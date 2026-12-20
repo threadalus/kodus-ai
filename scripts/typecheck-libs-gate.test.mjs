@@ -23,17 +23,27 @@ const run = (
         },
     });
 
+/** The `--diagnostics` tail `tsc` prints only after checking finished. */
+const DONE = 'Check time:             0.005s\nTotal time:             1.297s';
 const WEB_BACKLOG =
     "apps/web/src/page.tsx(3,7): error TS2322: Type 'string' is not assignable to type 'number'.";
 
 test('a clean type check passes', () => {
-    assert.equal(run('', 0).status, 0);
+    assert.equal(run(DONE, 0).status, 0);
 });
 
 test('pre-existing errors outside libs/ pass', () => {
-    const r = run(WEB_BACKLOG, 2);
+    const r = run(`${WEB_BACKLOG}\n${DONE}`, 2);
     assert.equal(r.status, 0, r.stdout);
     assert.match(r.stdout, /✅/);
+});
+
+test('a diagnostic that quotes a crash message passes', () => {
+    const r = run(
+        `apps/web/src/a.ts(1,1): error TS2322: Type '"FATAL ERROR"' is not assignable to type 'never'.\n  FATAL ERROR: JavaScript heap out of memory\n${DONE}`,
+        1,
+    );
+    assert.equal(r.status, 0, r.stdout);
 });
 
 test('a tsc killed by SIGKILL fails', () => {
@@ -44,7 +54,7 @@ test('a tsc killed by SIGKILL fails', () => {
 
 for (const exit of [137, 143]) {
     test(`a signal exit ${exit} fails even with diagnostics printed`, () => {
-        const r = run(WEB_BACKLOG, exit);
+        const r = run(`${WEB_BACKLOG}\n${DONE}`, exit);
         assert.equal(r.status, 1);
         assert.match(r.stdout, /killed by signal/);
     });
@@ -64,32 +74,36 @@ test('a Node heap OOM fails', () => {
         1,
     );
     assert.equal(r.status, 1);
-    assert.match(r.stdout, /crashed \(exit 1\)/);
+    assert.match(r.stdout, /stopped before it finished \(exit 1/);
 });
 
-test('a Go runtime OOM fails even after some diagnostics', () => {
-    const r = run(`${WEB_BACKLOG}\nfatal error: runtime: out of memory`, 2);
+test('an unrecognized failure after some diagnostics fails', () => {
+    const r = run(`${WEB_BACKLOG}\nsomething went wrong`, 1);
     assert.equal(r.status, 1);
-    assert.match(r.stdout, /crashed \(exit 2\)/);
+    assert.match(r.stdout, /stopped before it finished/);
 });
 
-test('a non-zero exit with no TypeScript diagnostic fails', () => {
-    const r = run('something went wrong', 1);
-    assert.equal(r.status, 1);
-    assert.match(r.stdout, /without printing any TypeScript diagnostic/);
-});
-
-test('a diagnostic that quotes a crash marker is not a crash', () => {
+test('a missing tsconfig fails', () => {
     const r = run(
-        `apps/web/src/a.ts(1,1): error TS2322: Type '"FATAL ERROR"' is not assignable to type 'never'.`,
-        2,
+        "error TS5058: The specified path does not exist: 'tsconfig.json'.",
+        1,
     );
-    assert.equal(r.status, 0, r.stdout);
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /stopped before it finished/);
+});
+
+test('a project-level error fails even when tsc finished', () => {
+    const r = run(
+        `error TS6053: File 'libs/missing.ts' not found.\n  Part of 'files' list in tsconfig.json\n${DONE}`,
+        1,
+    );
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /project-level error/);
 });
 
 test('TS2304 under libs/ fails', () => {
     const r = run(
-        `${WEB_BACKLOG}\nlibs/core/a.ts(4,2): error TS2304: Cannot find name 'googleKey'.`,
+        `${WEB_BACKLOG}\nlibs/core/a.ts(4,2): error TS2304: Cannot find name 'googleKey'.\n${DONE}`,
         2,
     );
     assert.equal(r.status, 1);
@@ -98,7 +112,7 @@ test('TS2304 under libs/ fails', () => {
 
 test('any error in libs/llm fails', () => {
     const r = run(
-        "libs/llm/a.ts(4,2): error TS2339: Property 'min' does not exist on type 'X'.",
+        `libs/llm/a.ts(4,2): error TS2339: Property 'min' does not exist on type 'X'.\n${DONE}`,
         2,
     );
     assert.equal(r.status, 1);
