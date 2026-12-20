@@ -251,6 +251,7 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
                 lastAnalyzedCommit,
                 promptReplyErrors,
                 suggestionsSaved,
+                deliveryError,
             } = await this.finalizeReviewProcessing(
                 context,
                 changedFiles,
@@ -276,6 +277,16 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
                         substage: 'bitbucket-prompt-reply',
                         severity: 'partial',
                         error,
+                    });
+                }
+                if (deliveryError) {
+                    // Posting threw before per-comment statuses existed.
+                    // Suggestions were still saved as FAILED.
+                    draft.errors.push({
+                        stage: this.stageName,
+                        substage: 'file-comment-delivery',
+                        severity: 'partial',
+                        error: deliveryError,
                     });
                 }
                 draft.lineComments = lineComments;
@@ -331,6 +342,7 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
         lastAnalyzedCommit: any;
         promptReplyErrors: Error[];
         suggestionsSaved: boolean;
+        deliveryError?: Error;
     }> {
         const {
             organizationAndTeamData,
@@ -382,7 +394,7 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
         const promptReplyErrors: Error[] = [];
 
         // Create line comments
-        const { commentResults, lastAnalyzedCommit } =
+        const { commentResults, lastAnalyzedCommit, deliveryError } =
             await this.createLineComments(
                 organizationAndTeamData,
                 pullRequest,
@@ -441,6 +453,7 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
             lastAnalyzedCommit,
             promptReplyErrors,
             suggestionsSaved,
+            deliveryError,
         };
     }
 
@@ -622,7 +635,15 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
                     repositoryName: repository?.name,
                 },
             });
-            throw error;
+            // Empty results still reach persistence, which records the
+            // prioritized suggestions as FAILED. The stage records the
+            // partial delivery error after that save.
+            return {
+                lastAnalyzedCommit: lastAnalyzedCommitFromContext,
+                commentResults: [],
+                deliveryError:
+                    error instanceof Error ? error : new Error(String(error)),
+            };
         }
     }
 

@@ -199,6 +199,19 @@ describe('CreateFileCommentsStage', () => {
                     substage: 'file-comment-delivery',
                 }),
             ]);
+            expect(
+                mockPullRequestService.aggregateAndSaveDataStructure,
+            ).toHaveBeenCalled();
+            expect(
+                mockSuggestionService.verifyIfSuggestionsWereSent,
+            ).toHaveBeenCalledWith(
+                context.organizationAndTeamData,
+                context.pullRequest,
+                expect.arrayContaining([
+                    expect.objectContaining({ id: 's1' }),
+                ]),
+                [],
+            );
         });
 
         it('groups comments for the same file together, critical → low within a file, files alphabetical', async () => {
@@ -426,6 +439,9 @@ describe('CreateFileCommentsStage', () => {
                     substage: 'file-comment-delivery',
                 }),
             ]);
+            expect(
+                mockPullRequestService.aggregateAndSaveDataStructure,
+            ).toHaveBeenCalled();
         });
     });
 
