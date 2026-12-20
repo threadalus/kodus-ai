@@ -9,6 +9,10 @@ import { IAutomationExecution } from '@libs/automation/domain/automationExecutio
 import { CodeReviewPipelineContext } from '@libs/code-review/pipeline/context/code-review-pipeline.context';
 import { SUMMARY_GENERATION_FAILED_REASON } from '@libs/code-review/pipeline/constants/error-reasons';
 import { describePipelineError } from '@libs/code-review/utils/describe-pipeline-error';
+import {
+    countUndeliveredReviewComments,
+    undeliveredReviewCommentsReason,
+} from '@libs/code-review/utils/undelivered-review-comments';
 import { StageVisibility } from '@libs/core/infrastructure/pipeline/enums/stage-visibility.enum';
 import {
     CheckConclusion,
@@ -178,9 +182,14 @@ export class CodeReviewPipelineObserver implements IPipelineObserver {
         const hasCriticalError =
             context.statusInfo.status === AutomationStatus.ERROR ||
             errors.some((e) => (e.severity ?? 'critical') === 'critical');
+        const undeliveredCommentCount = countUndeliveredReviewComments(
+            context.lineComments,
+            context.prLevelCommentResults,
+        );
         const hasPartialError =
             context.statusInfo.status === AutomationStatus.PARTIAL_ERROR ||
-            errors.some((e) => e.severity === 'partial');
+            errors.some((e) => e.severity === 'partial') ||
+            undeliveredCommentCount > 0;
 
         // A review that could not run because the org's own API key is out of
         // credits did not fail: only the org can fix it, and a red check would
@@ -249,13 +258,20 @@ export class CodeReviewPipelineObserver implements IPipelineObserver {
         }
 
         if (hasPartialError) {
-            const partialReason = this.buildPipelineFailureReason(context);
+            const partialReason = [
+                undeliveredCommentCount > 0
+                    ? undeliveredReviewCommentsReason(undeliveredCommentCount)
+                    : undefined,
+                this.buildPipelineFailureReason(context),
+            ]
+                .filter(Boolean)
+                .join('\n');
             await this.pipelineChecksService.finalizeCheck(
                 observerContext,
                 context,
                 CheckConclusion.NEUTRAL,
                 CheckStageNames._pipelineEndPartial,
-                partialReason,
+                partialReason || undefined,
             );
             return;
         }

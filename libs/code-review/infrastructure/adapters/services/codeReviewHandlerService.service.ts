@@ -25,6 +25,10 @@ import {
 import { withFallbackWarnings } from '@libs/code-review/infrastructure/agents/engine/review-warnings';
 import { CodeReviewPipelineContext } from '@libs/code-review/pipeline/context/code-review-pipeline.context';
 import { describePipelineError } from '@libs/code-review/utils/describe-pipeline-error';
+import {
+    countUndeliveredReviewComments,
+    undeliveredReviewCommentsReason,
+} from '@libs/code-review/utils/undelivered-review-comments';
 import { OrganizationParametersKey } from '@libs/core/domain/enums';
 import { PlatformType } from '@libs/core/domain/enums/platform-type.enum';
 import { OrganizationAndTeamData } from '@libs/core/infrastructure/config/types/general/organizationAndTeamData';
@@ -290,6 +294,10 @@ export class CodeReviewHandlerService {
             const hasPartialError = collectedErrors.some(
                 (e) => e.severity === 'partial',
             );
+            const undeliveredCommentCount = countUndeliveredReviewComments(
+                result.lineComments,
+                result.prLevelCommentResults,
+            );
 
             // Why the run failed, in the user's words. `classifiedStatus.message`
             // is NOT a usable fallback here: stages that fail without throwing
@@ -302,7 +310,10 @@ export class CodeReviewHandlerService {
                     collectedErrors.find(
                         (e) => (e.severity ?? 'critical') === 'critical',
                     ) ?? collectedErrors[0],
-                ).text;
+                ).text ||
+                (undeliveredCommentCount > 0
+                    ? undeliveredReviewCommentsReason(undeliveredCommentCount)
+                    : undefined);
 
             let classifiedStatus = result.statusInfo;
             if (classifiedStatus.status === AutomationStatus.IN_PROGRESS) {
@@ -314,7 +325,7 @@ export class CodeReviewHandlerService {
                             ? `Code review failed: ${failureReason}`
                             : 'Code review failed: one or more critical stages did not complete.',
                     };
-                } else if (hasPartialError) {
+                } else if (hasPartialError || undeliveredCommentCount > 0) {
                     classifiedStatus = {
                         ...classifiedStatus,
                         status: AutomationStatus.PARTIAL_ERROR,
