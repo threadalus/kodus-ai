@@ -15,8 +15,35 @@
 set -uo pipefail
 
 # `tsc` exits non-zero whenever ANY error exists (including the pre-existing
-# frontend backlog), so ignore its exit code and inspect the output instead.
-output="$(pnpm --silent typecheck 2>&1 || true)"
+# frontend backlog), so a non-zero exit alone is not a failure: the output is
+# what decides. TYPECHECK_CMD exists for the gate's own tests.
+output="$(bash -c "${TYPECHECK_CMD:-pnpm --silent typecheck}" 2>&1)"
+tsc_exit=$?
+
+# A `tsc` that was killed (OOM, timeout) or crashed never finished checking, so
+# its silence about libs/ proves nothing. Fail instead of reporting green.
+crash=""
+if [ "$tsc_exit" -ge 128 ]; then
+    crash="killed by signal $((tsc_exit - 128)) (exit ${tsc_exit}; 137 is usually the OOM killer)"
+elif [ "$tsc_exit" -eq 126 ] || [ "$tsc_exit" -eq 127 ]; then
+    crash="could not be run (exit ${tsc_exit})"
+elif [ "$tsc_exit" -ne 0 ]; then
+    # Markers are read off non-diagnostic lines only: a TS message may quote any text.
+    # No `grep -q`: under pipefail its early exit SIGPIPEs printf and flips the result.
+    if printf '%s\n' "$output" | grep -vE 'error TS[0-9]+:' \
+        | grep -E 'FATAL ERROR|JavaScript heap out of memory|Allocation failed|runtime: out of memory|^fatal error:|^panic:|^Killed' >/dev/null; then
+        crash="crashed (exit ${tsc_exit})"
+    elif ! printf '%s\n' "$output" | grep -E 'error TS[0-9]+:' >/dev/null; then
+        crash="failed without printing any TypeScript diagnostic (exit ${tsc_exit})"
+    fi
+fi
+
+if [ -n "$crash" ]; then
+    echo "❌ The type check ${crash}, so libs/ were not verified."
+    echo ""
+    printf '%s\n' "$output" | tail -n 40
+    exit 1
+fi
 
 violations="$(printf '%s\n' "$output" | grep -E '^libs/.*\): error TS2304' || true)"
 
