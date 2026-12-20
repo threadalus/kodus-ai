@@ -210,6 +210,111 @@ describe('CodeReviewPipelineObserver', () => {
         );
     });
 
+    describe('undelivered review comments', () => {
+        const failedComment = (deliveryStatus: DeliveryStatus) =>
+            ({
+                comment: { path: 'src/user.ts', body: 'Missing check' },
+                deliveryStatus,
+            }) as any;
+        const sentComment = {
+            comment: { path: 'src/ok.ts', body: 'Fine' },
+            deliveryStatus: DeliveryStatus.SENT,
+        } as any;
+
+        it.each([
+            ['lineComments', DeliveryStatus.FAILED, 'partial'],
+            ['lineComments', DeliveryStatus.FAILED_LINES_MISMATCH, 'partial'],
+            ['prLevelCommentResults', DeliveryStatus.FAILED, 'partial'],
+            [
+                'prLevelCommentResults',
+                DeliveryStatus.FAILED_LINES_MISMATCH,
+                'partial',
+            ],
+            ['lineComments', DeliveryStatus.FAILED, 'total'],
+            ['lineComments', DeliveryStatus.FAILED_LINES_MISMATCH, 'total'],
+            ['prLevelCommentResults', DeliveryStatus.FAILED, 'total'],
+            [
+                'prLevelCommentResults',
+                DeliveryStatus.FAILED_LINES_MISMATCH,
+                'total',
+            ],
+        ] as const)(
+            'finalizes as NEUTRAL when %s records a %s %s delivery failure',
+            async (channel, deliveryStatus, kind) => {
+                context.statusInfo = {
+                    status: AutomationStatus.IN_PROGRESS,
+                } as any;
+                context.errors = [];
+                context[channel] =
+                    kind === 'partial'
+                        ? [sentComment, failedComment(deliveryStatus)]
+                        : [failedComment(deliveryStatus)];
+
+                await observer.onPipelineFinish(
+                    context as CodeReviewPipelineContext,
+                    observersContext,
+                );
+
+                expect(
+                    mockPipelineCheckService.finalizeCheck,
+                ).toHaveBeenCalledWith(
+                    observersContext,
+                    context,
+                    CheckConclusion.NEUTRAL,
+                    CheckStageNames._pipelineEndPartial,
+                    '1 review comment(s) could not be posted',
+                );
+            },
+        );
+
+        it('does not take the human-approval success path when comments failed to post', async () => {
+            context.statusInfo = {
+                status: AutomationStatus.IN_PROGRESS,
+            } as any;
+            context.errors = [];
+            context.noPendingReviewFindings = true;
+            context.lineComments = [failedComment(DeliveryStatus.FAILED)];
+
+            await observer.onPipelineFinish(
+                context as CodeReviewPipelineContext,
+                observersContext,
+            );
+
+            expect(mockPipelineCheckService.finalizeCheck).toHaveBeenCalledWith(
+                observersContext,
+                context,
+                CheckConclusion.NEUTRAL,
+                CheckStageNames._pipelineEndPartial,
+                '1 review comment(s) could not be posted',
+            );
+        });
+
+        it('keeps FAILURE when a critical error co-occurs with undelivered comments', async () => {
+            context.statusInfo = { status: AutomationStatus.ERROR } as any;
+            context.errors = [
+                {
+                    stage: 'AgentReviewStage',
+                    error: new Error('Path not found: /chat/completions'),
+                    severity: 'critical',
+                } as any,
+            ];
+            context.lineComments = [failedComment(DeliveryStatus.FAILED)];
+
+            await observer.onPipelineFinish(
+                context as CodeReviewPipelineContext,
+                observersContext,
+            );
+
+            expect(mockPipelineCheckService.finalizeCheck).toHaveBeenCalledWith(
+                observersContext,
+                context,
+                CheckConclusion.FAILURE,
+                CheckStageNames._pipelineEndFailure,
+                expect.any(String),
+            );
+        });
+    });
+
     it('still finalizes as NEUTRAL when a summary-generation failure co-occurs with a real partial error (#1844)', async () => {
         context.statusInfo = { status: AutomationStatus.SUCCESS } as any;
         context.errors = [

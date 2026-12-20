@@ -25,6 +25,10 @@ import {
 import { withFallbackWarnings } from '@libs/code-review/infrastructure/agents/engine/review-warnings';
 import { CodeReviewPipelineContext } from '@libs/code-review/pipeline/context/code-review-pipeline.context';
 import { describePipelineError } from '@libs/code-review/utils/describe-pipeline-error';
+import {
+    countUndeliveredReviewComments,
+    undeliveredReviewCommentsReason,
+} from '@libs/code-review/utils/undelivered-review-comments';
 import { OrganizationParametersKey } from '@libs/core/domain/enums';
 import { PlatformType } from '@libs/core/domain/enums/platform-type.enum';
 import { OrganizationAndTeamData } from '@libs/core/infrastructure/config/types/general/organizationAndTeamData';
@@ -275,15 +279,22 @@ export class CodeReviewHandlerService {
             );
 
             const collectedErrors = result.errors || [];
+            const undeliveredCommentCount = countUndeliveredReviewComments(
+                result.lineComments,
+                result.prLevelCommentResults,
+            );
             // The automation stores this on the execution: the approval cron
             // reads the status, and this is the part of the pipeline's
             // decision the status alone cannot carry (#2408).
             // No errors means no evidence either way: the marker is left off
-            // and the cron keeps its fail-closed reading.
+            // and the cron keeps its fail-closed reading. Undelivered comments
+            // are evidence: a finding that never reached the PR must block.
             const reviewApprovalBlocked =
-                collectedErrors.length > 0
-                    ? reviewErrorsBlockApproval(collectedErrors)
-                    : undefined;
+                undeliveredCommentCount > 0
+                    ? true
+                    : collectedErrors.length > 0
+                      ? reviewErrorsBlockApproval(collectedErrors)
+                      : undefined;
             const hasCriticalError = collectedErrors.some(
                 (e) => (e.severity ?? 'critical') === 'critical',
             );
@@ -302,7 +313,10 @@ export class CodeReviewHandlerService {
                     collectedErrors.find(
                         (e) => (e.severity ?? 'critical') === 'critical',
                     ) ?? collectedErrors[0],
-                ).text;
+                ).text ||
+                (undeliveredCommentCount > 0
+                    ? undeliveredReviewCommentsReason(undeliveredCommentCount)
+                    : undefined);
 
             let classifiedStatus = result.statusInfo;
             if (classifiedStatus.status === AutomationStatus.IN_PROGRESS) {
@@ -314,7 +328,7 @@ export class CodeReviewHandlerService {
                             ? `Code review failed: ${failureReason}`
                             : 'Code review failed: one or more critical stages did not complete.',
                     };
-                } else if (hasPartialError) {
+                } else if (hasPartialError || undeliveredCommentCount > 0) {
                     classifiedStatus = {
                         ...classifiedStatus,
                         status: AutomationStatus.PARTIAL_ERROR,

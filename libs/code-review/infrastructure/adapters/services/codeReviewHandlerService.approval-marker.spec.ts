@@ -84,6 +84,76 @@ describe('CodeReviewHandlerService — reviewApprovalBlocked', () => {
     });
 });
 
+describe('CodeReviewHandlerService — undelivered review comments', () => {
+    it.each([
+        ['lineComments', 'failed', 'partial'],
+        ['lineComments', 'failed_lines_mismatch', 'partial'],
+        ['prLevelCommentResults', 'failed', 'partial'],
+        ['prLevelCommentResults', 'failed_lines_mismatch', 'partial'],
+        ['lineComments', 'failed', 'total'],
+        ['lineComments', 'failed_lines_mismatch', 'total'],
+        ['prLevelCommentResults', 'failed', 'total'],
+        ['prLevelCommentResults', 'failed_lines_mismatch', 'total'],
+    ] as const)(
+        'records PARTIAL_ERROR when %s has a %s %s delivery failure',
+        async (channel, deliveryStatus, kind) => {
+            const failed = {
+                comment: { body: 'never posted' },
+                deliveryStatus,
+            };
+            const sent = {
+                comment: { body: 'posted' },
+                deliveryStatus: 'sent',
+            };
+            const result = (await run([], {
+                [channel]: kind === 'partial' ? [sent, failed] : [failed],
+            })) as any;
+
+            expect(result.statusInfo.status).toBe(
+                AutomationStatus.PARTIAL_ERROR,
+            );
+            expect(result.statusInfo.message).toContain(
+                '1 review comment(s) could not be posted',
+            );
+            expect(result.reviewApprovalBlocked).toBe(true);
+        },
+    );
+
+    it('blocks approval when a summary-only partial error co-occurs with an undelivered comment', async () => {
+        const result = (await run(
+            [
+                {
+                    stage: 'FinishCommentsStage',
+                    error: new Error('auxiliary stage failed'),
+                    severity: 'partial',
+                    metadata: { reason: SUMMARY_GENERATION_FAILED_REASON },
+                },
+            ],
+            {
+                lineComments: [
+                    {
+                        comment: { body: 'never posted' },
+                        deliveryStatus: 'failed',
+                    },
+                ],
+            },
+        )) as any;
+
+        expect(result.statusInfo.status).toBe(AutomationStatus.PARTIAL_ERROR);
+        expect(result.reviewApprovalBlocked).toBe(true);
+    });
+
+    it('keeps ERROR when a critical pipeline error co-occurs with undelivered comments', async () => {
+        const result = (await run([{ severity: 'critical' }], {
+            lineComments: [
+                { comment: { body: 'never posted' }, deliveryStatus: 'failed' },
+            ],
+        })) as any;
+
+        expect(result.statusInfo.status).toBe(AutomationStatus.ERROR);
+    });
+});
+
 describe('CodeReviewHandlerService — readiness after a rebase that changed nothing (#2896)', () => {
     const rebasedHumanReview = {
         headSha: 'rebased',

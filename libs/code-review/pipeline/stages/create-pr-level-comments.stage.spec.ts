@@ -219,7 +219,14 @@ describe('CreatePrLevelCommentsStage — input contract', () => {
         ]);
         // Approval reads these: nothing was posted.
         expect(out.prLevelCommentResults ?? []).toEqual([]);
+        expect(out.errors).toEqual([
+            expect.objectContaining({
+                severity: 'partial',
+                substage: 'pr-level-comment-delivery',
+            }),
+        ]);
     });
+
     it('records missing prompt delivery as partial without mutating frozen context', async () => {
         const error = new Error('reply failed');
         commentManagerService.createPrLevelReviewComments.mockImplementation(
