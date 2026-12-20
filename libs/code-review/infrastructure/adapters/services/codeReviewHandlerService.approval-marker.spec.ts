@@ -115,8 +115,33 @@ describe('CodeReviewHandlerService — undelivered review comments', () => {
             expect(result.statusInfo.message).toContain(
                 '1 review comment(s) could not be posted',
             );
+            expect(result.reviewApprovalBlocked).toBe(true);
         },
     );
+
+    it('blocks approval when a summary-only partial error co-occurs with an undelivered comment', async () => {
+        const result = (await run(
+            [
+                {
+                    stage: 'FinishCommentsStage',
+                    error: new Error('auxiliary stage failed'),
+                    severity: 'partial',
+                    metadata: { reason: SUMMARY_GENERATION_FAILED_REASON },
+                },
+            ],
+            {
+                lineComments: [
+                    {
+                        comment: { body: 'never posted' },
+                        deliveryStatus: 'failed',
+                    },
+                ],
+            },
+        )) as any;
+
+        expect(result.statusInfo.status).toBe(AutomationStatus.PARTIAL_ERROR);
+        expect(result.reviewApprovalBlocked).toBe(true);
+    });
 
     it('keeps ERROR when a critical pipeline error co-occurs with undelivered comments', async () => {
         const result = (await run([{ severity: 'critical' }], {

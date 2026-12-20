@@ -279,24 +279,27 @@ export class CodeReviewHandlerService {
             );
 
             const collectedErrors = result.errors || [];
+            const undeliveredCommentCount = countUndeliveredReviewComments(
+                result.lineComments,
+                result.prLevelCommentResults,
+            );
             // The automation stores this on the execution: the approval cron
             // reads the status, and this is the part of the pipeline's
             // decision the status alone cannot carry (#2408).
             // No errors means no evidence either way: the marker is left off
-            // and the cron keeps its fail-closed reading.
+            // and the cron keeps its fail-closed reading. Undelivered comments
+            // are evidence: a finding that never reached the PR must block.
             const reviewApprovalBlocked =
-                collectedErrors.length > 0
-                    ? reviewErrorsBlockApproval(collectedErrors)
-                    : undefined;
+                undeliveredCommentCount > 0
+                    ? true
+                    : collectedErrors.length > 0
+                      ? reviewErrorsBlockApproval(collectedErrors)
+                      : undefined;
             const hasCriticalError = collectedErrors.some(
                 (e) => (e.severity ?? 'critical') === 'critical',
             );
             const hasPartialError = collectedErrors.some(
                 (e) => e.severity === 'partial',
-            );
-            const undeliveredCommentCount = countUndeliveredReviewComments(
-                result.lineComments,
-                result.prLevelCommentResults,
             );
 
             // Why the run failed, in the user's words. `classifiedStatus.message`
