@@ -7,9 +7,11 @@ import { Page } from "@components/ui/page";
 import { toast } from "@components/ui/toaster/use-toast";
 import {
     createOrUpdateOrganizationParameter,
+    getBYOK,
     type LLMConfigStatus,
 } from "@services/organizationParameters/fetch";
 import { OrganizationParametersConfigKey } from "@services/parameters/types";
+import { hashKey } from "@tanstack/react-query";
 import { ArrowLeftIcon } from "lucide-react";
 import { revalidateServerSidePath } from "src/core/utils/revalidate-server-side";
 
@@ -113,11 +115,27 @@ export function ByokProviderPageClient({
                     probeModelId={probeModelId}
                     onCancel={goBack}
                     onSave={async (edit) => {
-                        const blob = buildByokBlob(existing, edit);
                         try {
+                            const fresh = await getBYOK();
+                            const current = fresh?.credentials.find(
+                                (c) => c.id === credential.id,
+                            );
+                            if (
+                                !fresh ||
+                                !current ||
+                                hashKey([current]) !== hashKey([credential])
+                            ) {
+                                toast({
+                                    variant: "danger",
+                                    title: "This connection changed",
+                                    description:
+                                        "Refresh the page before editing it again.",
+                                });
+                                return;
+                            }
                             await createOrUpdateOrganizationParameter(
                                 OrganizationParametersConfigKey.BYOK_CONFIG,
-                                blob,
+                                buildByokBlob(fresh, edit),
                             );
                             toast({
                                 variant: "success",

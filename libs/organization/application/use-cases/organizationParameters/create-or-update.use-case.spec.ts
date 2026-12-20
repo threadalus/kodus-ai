@@ -162,6 +162,14 @@ describe('CreateOrUpdateOrganizationParametersUseCase — BYOK write path', () =
             });
         });
 
+        it('keeps the saved name when a client omits it', async () => {
+            const { useCase, persisted } = buildUseCase(existing);
+            const incoming = rename(undefined);
+            delete incoming.credentials[0].displayName;
+            await saveByok(useCase, incoming);
+            expect(persisted.value.credentials[0].displayName).toBe('Original');
+        });
+
         it('removes a cleared name', async () => {
             const { useCase, persisted } = buildUseCase(existing);
             await saveByok(useCase, rename('   '));

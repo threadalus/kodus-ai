@@ -313,9 +313,7 @@ export const buildByokBlob = (
 
                 const next = keepCredential(c, edit.apiKey, edit.settings);
                 if (edit.displayName !== undefined) {
-                    const name = edit.displayName.trim();
-                    if (name) next.displayName = name;
-                    else delete next.displayName;
+                    next.displayName = edit.displayName.trim();
                 }
                 return next;
             });

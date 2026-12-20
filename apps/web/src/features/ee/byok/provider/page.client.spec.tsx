@@ -1,8 +1,10 @@
 /** @jest-environment jsdom */
 import "@testing-library/jest-dom";
 
+import { toast } from "@components/ui/toaster/use-toast";
 import {
     createOrUpdateOrganizationParameter,
+    getBYOK,
     testBYOKModel,
 } from "@services/organizationParameters/fetch";
 import { OrganizationParametersConfigKey } from "@services/parameters/types";
@@ -20,6 +22,7 @@ jest.mock("src/core/utils/revalidate-server-side", () => ({
 jest.mock("@components/ui/toaster/use-toast", () => ({ toast: jest.fn() }));
 jest.mock("@services/organizationParameters/fetch", () => ({
     createOrUpdateOrganizationParameter: jest.fn(),
+    getBYOK: jest.fn(),
     testBYOKModel: jest.fn(async () => ({ ok: true, latencyMs: 1 })),
 }));
 jest.mock("@services/organizationParameters/hooks", () => ({
@@ -70,14 +73,17 @@ const existing: BYOKConfig = {
     routing: { defaultModelId: "m1", fallbackModelId: "m2" },
 };
 
-beforeEach(() => jest.clearAllMocks());
+beforeEach(() => {
+    jest.clearAllMocks();
+    jest.mocked(getBYOK).mockResolvedValue(existing);
+});
 
 it.each([
     {
         title: "OpenCode",
         credential: namedGateway,
         value: "   ",
-        expected: [gateway, anthropic, openai],
+        expected: [{ ...gateway, displayName: "" }, anthropic, openai],
     },
     {
         title: "Anthropic-compatible",
@@ -128,6 +134,61 @@ it.each([
                 provider: credential.provider,
             }),
         );
+    },
+);
+
+it("keeps newer routing and other connection names when saving a rename", async () => {
+    const routing = { defaultModelId: "m3" };
+    const updated = { ...namedGateway, displayName: "Updated elsewhere" };
+    jest.mocked(getBYOK).mockResolvedValueOnce({
+        ...existing,
+        routing,
+        credentials: [updated, ...existing.credentials.slice(1)],
+    });
+    render(<ByokProviderPageClient existing={existing} credentialId="c" />);
+    fireEvent.change(screen.getByLabelText(/display name/i), {
+        target: { value: "Meta Muse" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+
+    await waitFor(() =>
+        expect(createOrUpdateOrganizationParameter).toHaveBeenCalledWith(
+            OrganizationParametersConfigKey.BYOK_CONFIG,
+            {
+                ...existing,
+                routing,
+                credentials: [
+                    updated,
+                    anthropic,
+                    { ...openai, displayName: "Meta Muse" },
+                ],
+            },
+        ),
+    );
+});
+
+it.each([
+    { credentials: [] },
+    { credentials: [{ ...existing.credentials[0], displayName: "Renamed" }] },
+])(
+    "refuses to overwrite a deleted or changed connection (%j)",
+    async ({ credentials }) => {
+        jest.mocked(getBYOK).mockResolvedValueOnce({
+            ...existing,
+            credentials,
+        });
+        render(<ByokProviderPageClient existing={existing} credentialId="a" />);
+        fireEvent.change(screen.getByLabelText(/display name/i), {
+            target: { value: "New name" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: /save/i }));
+
+        await waitFor(() =>
+            expect(toast).toHaveBeenCalledWith(
+                expect.objectContaining({ variant: "danger" }),
+            ),
+        );
+        expect(createOrUpdateOrganizationParameter).not.toHaveBeenCalled();
     },
 );
 

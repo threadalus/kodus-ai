@@ -680,11 +680,13 @@ export class CreateOrUpdateOrganizationParametersUseCase implements IUseCase {
             // provider requires an apiKey. Guards against persisting a keyless
             // BYOK credential the runtime can't use.
             this.validateCredentialAuth(encrypted);
-            if (
-                displayName !== undefined &&
-                !isKeylessCredential(cred.provider)
-            ) {
-                const name = parseCredentialDisplayName(displayName);
+            if (!isKeylessCredential(cred.provider)) {
+                const name =
+                    displayName !== undefined
+                        ? parseCredentialDisplayName(displayName)
+                        : byId?.provider === cred.provider
+                          ? byId.displayName
+                          : undefined;
                 if (name) encrypted.displayName = name;
             }
             return encrypted;
