@@ -15,8 +15,33 @@
 set -uo pipefail
 
 # `tsc` exits non-zero whenever ANY error exists (including the pre-existing
-# frontend backlog), so ignore its exit code and inspect the output instead.
-output="$(pnpm --silent typecheck 2>&1 || true)"
+# frontend backlog), so a non-zero exit alone is not a failure: the output is
+# what decides. `--diagnostics` makes `tsc` print its stats (ending in
+# `Total time:`) only once checking has finished. TYPECHECK_CMD exists for the
+# gate's own tests.
+output="$(bash -c "${TYPECHECK_CMD:-pnpm --silent typecheck --diagnostics}" 2>&1)"
+tsc_exit=$?
+
+# A `tsc` that was killed (OOM, timeout), crashed, or stopped on a project-level
+# error never checked libs/, so its silence about them proves nothing.
+# No `grep -q`: under pipefail its early exit SIGPIPEs printf and flips the result.
+incomplete=""
+if [ "$tsc_exit" -ge 128 ]; then
+    incomplete="was killed by signal $((tsc_exit - 128)) (exit ${tsc_exit}; 137 is usually the OOM killer)"
+elif [ "$tsc_exit" -eq 126 ] || [ "$tsc_exit" -eq 127 ]; then
+    incomplete="could not be run (exit ${tsc_exit})"
+elif ! printf '%s\n' "$output" | grep -E '^Total time:' >/dev/null; then
+    incomplete="stopped before it finished (exit ${tsc_exit}, no --diagnostics summary)"
+elif printf '%s\n' "$output" | grep -E '^error TS[0-9]+:' >/dev/null; then
+    incomplete="hit a project-level error (exit ${tsc_exit})"
+fi
+
+if [ -n "$incomplete" ]; then
+    echo "❌ The type check ${incomplete}, so libs/ were not verified."
+    echo ""
+    printf '%s\n' "$output" | tail -n 40
+    exit 1
+fi
 
 violations="$(printf '%s\n' "$output" | grep -E '^libs/.*\): error TS2304' || true)"
 
