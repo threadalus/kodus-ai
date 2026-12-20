@@ -25,7 +25,7 @@ import type {
     LlmTask,
     ReasoningEffort,
 } from "../_types";
-import { TASK_LABELS } from "../_utils";
+import { credentialDisplayName, TASK_LABELS } from "../_utils";
 import { DeleteRejectionAlert, useDeleteModel } from "./delete-model-flow";
 import { ProviderLogo } from "./provider-logo";
 
@@ -139,6 +139,7 @@ export function ModelRow({
     const providerLabel = provider
         ? (PROVIDER_LABELS[provider] ?? provider)
         : undefined;
+    const connectionName = credential && credentialDisplayName(credential);
     const settings = (credential?.settings ?? {}) as Record<string, unknown>;
     const baseURL =
         typeof settings.baseURL === "string" ? settings.baseURL : undefined;
@@ -176,8 +177,8 @@ export function ModelRow({
                                 {displayName}
                             </span>
                             {providerLabel && (
-                                <span className="text-text-tertiary text-xs">
-                                    {providerLabel}
+                                <span className="text-text-tertiary text-xs wrap-anywhere">
+                                    {connectionName ?? providerLabel}
                                 </span>
                             )}
 

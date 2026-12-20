@@ -42,7 +42,7 @@ export type NewCredentialInput = {
  * - connect             — first model for the org (new credential + model, sets default)
  * - add-new-provider    — add a model whose provider has no credential yet (new credential + model)
  * - add-existing-provider — add a model reusing a connected provider's credential (key deduped)
- * - rotate              — replace/keep a credential's key (+ optional settings), no model change
+ * - rotate              — edit a connection's name, key or settings, no model change
  * - edit-model          — replace a model's config fields, preserving its id/credentialId
  */
 export type BuildV2Edit =
@@ -71,6 +71,8 @@ export type BuildV2Edit =
           credentialId: string;
           /** New key, or "" to keep the stored ciphertext. NEVER the •••• mask. */
           apiKey: string;
+          /** Omit to keep the saved name, or send a blank name to clear it. */
+          displayName?: string;
           settings?: Record<string, unknown>;
       }
     | {
@@ -305,11 +307,18 @@ export const buildByokBlob = (
         }
 
         case "rotate": {
-            const credentials = (existing?.credentials ?? []).map((c) =>
-                c.id === edit.credentialId
-                    ? keepCredential(c, edit.apiKey, edit.settings)
-                    : keepCredential(c),
-            );
+            const credentials = (existing?.credentials ?? []).map((c) => {
+                if (c.id !== edit.credentialId || c.managed)
+                    return keepCredential(c);
+
+                const next = keepCredential(c, edit.apiKey, edit.settings);
+                if (edit.displayName !== undefined) {
+                    const name = edit.displayName.trim();
+                    if (name) next.displayName = name;
+                    else delete next.displayName;
+                }
+                return next;
+            });
             const models = [...(existing?.models ?? [])];
             return { version: 2, credentials, models, routing };
         }

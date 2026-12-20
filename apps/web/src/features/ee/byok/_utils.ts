@@ -8,6 +8,7 @@ import {
 import { hasPermission } from "src/core/utils/permission-map";
 
 import type { OrganizationLicense } from "../subscription/_services/billing/types";
+import { isChatGptPlanProvider } from "./_data/chatgpt-plan";
 import { modelLabeler } from "./_data/model-label";
 import { isPlatformFundedProvider } from "./_data/platform-funded";
 import type {
@@ -79,6 +80,17 @@ const isByokConfig = (
     !!config &&
     typeof config === "object" &&
     (config as { version?: unknown }).version === 2;
+
+export const isEditableCredential = (credential: BYOKCredential) =>
+    !credential.managed &&
+    !isPlatformFundedProvider(credential.provider) &&
+    !isChatGptPlanProvider(credential.provider);
+
+export const credentialDisplayName = (credential: BYOKCredential) =>
+    isEditableCredential(credential) &&
+    typeof credential.displayName === "string"
+        ? credential.displayName.trim() || undefined
+        : undefined;
 
 /**
  * Group the v2 config's models by NON-managed credential. Returns one group per

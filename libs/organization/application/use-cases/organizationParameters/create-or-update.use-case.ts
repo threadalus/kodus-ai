@@ -615,7 +615,8 @@ export class CreateOrUpdateOrganizationParametersUseCase implements IUseCase {
             }
         }
 
-        const credentials = (next.credentials ?? []).map((cred) => {
+        const credentials = (next.credentials ?? []).map((input) => {
+            const { displayName, ...cred } = input;
             // A managed credential carries NO secret of its own — the runtime
             // resolves the Kodus-funded key from env. Skip the encrypt/keep +
             // auth pass entirely: the provider-based `prior` fallback below would
@@ -679,6 +680,13 @@ export class CreateOrUpdateOrganizationParametersUseCase implements IUseCase {
             // provider requires an apiKey. Guards against persisting a keyless
             // BYOK credential the runtime can't use.
             this.validateCredentialAuth(encrypted);
+            if (
+                displayName !== undefined &&
+                !isKeylessCredential(cred.provider)
+            ) {
+                const name = parseCredentialDisplayName(displayName);
+                if (name) encrypted.displayName = name;
+            }
             return encrypted;
         });
 
@@ -840,6 +848,19 @@ export class CreateOrUpdateOrganizationParametersUseCase implements IUseCase {
         return /^.{2}\.{3}.{3}$/.test(value);
     }
 }
+
+const parseCredentialDisplayName = (value: unknown): string => {
+    if (typeof value !== 'string') {
+        throw new BadRequestException('Provider display name must be a string');
+    }
+    const name = value.trim();
+    if (name.length > 64 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(name)) {
+        throw new BadRequestException(
+            'Provider display name must be a single line of up to 64 characters',
+        );
+    }
+    return name;
+};
 
 const credentialBaseURL = (cred: BYOKCredential): string | undefined => {
     const value = (cred.settings as Record<string, unknown> | undefined)

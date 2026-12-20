@@ -28,6 +28,8 @@ export interface BYOKCredential {
     id: string;
     /** Provider id (matches a BYOKProvider value). */
     provider: string;
+    /** Optional label for this connection. Multiple credentials can share a name. */
+    displayName?: string;
     /** Encrypted key ciphertext. Absent for a managed credential. */
     apiKey?: string;
     /** Provider-specific settings (baseURL, vertexLocation, aws*, openrouter*). */

@@ -3,6 +3,7 @@ import "@testing-library/jest-dom";
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
+import type { BuildV2Edit } from "./byok-write";
 import { RotatePanel } from "./rotate-panel";
 
 // The panel probes the credential before persisting. Both probes succeed here —
@@ -53,11 +54,11 @@ const credential = {
 
 const renderPanel = () => {
     const onSave = jest.fn(
-        async (_apiKey: string, _settings?: Record<string, unknown>) => {},
+        async (_edit: Extract<BuildV2Edit, { kind: "rotate" }>) => {},
     );
     render(
         <RotatePanel
-            credential={credential as any}
+            credential={credential}
             onSave={onSave}
             onCancel={() => {}}
         />,
@@ -82,15 +83,12 @@ describe("RotatePanel — a key rotation must not erase the credential's setting
         save();
 
         await waitFor(() => expect(onSave).toHaveBeenCalled());
-        const [, settings] = onSave.mock.calls[0] as unknown as [
-            string,
-            Record<string, unknown>,
-        ];
-        expect(settings.openrouterProviderOrder).toEqual([
+        const [{ settings }] = onSave.mock.calls[0];
+        expect(settings?.openrouterProviderOrder).toEqual([
             "moonshot",
             "together",
         ]);
-        expect(settings.openrouterAllowFallbacks).toBe(false);
+        expect(settings?.openrouterAllowFallbacks).toBe(false);
     });
 
     it("carries through a stored setting no form owns", async () => {
@@ -99,11 +97,8 @@ describe("RotatePanel — a key rotation must not erase the credential's setting
         save();
 
         await waitFor(() => expect(onSave).toHaveBeenCalled());
-        const [, settings] = onSave.mock.calls[0] as unknown as [
-            string,
-            Record<string, unknown>,
-        ];
-        expect(settings.futureKnob).toBe(7);
+        const [{ settings }] = onSave.mock.calls[0];
+        expect(settings?.futureKnob).toBe(7);
     });
 
     it("lets the user edit the pin here, and saves what they typed", async () => {
@@ -115,11 +110,8 @@ describe("RotatePanel — a key rotation must not erase the credential's setting
         save();
 
         await waitFor(() => expect(onSave).toHaveBeenCalled());
-        const [, settings] = onSave.mock.calls[0] as unknown as [
-            string,
-            Record<string, unknown>,
-        ];
-        expect(settings.openrouterProviderOrder).toEqual([
+        const [{ settings }] = onSave.mock.calls[0];
+        expect(settings?.openrouterProviderOrder).toEqual([
             "baseten",
             "fireworks",
         ]);
@@ -131,7 +123,7 @@ describe("RotatePanel — a key rotation must not erase the credential's setting
         save();
 
         await waitFor(() => expect(onSave).toHaveBeenCalled());
-        const [apiKey] = onSave.mock.calls[0];
+        const [{ apiKey }] = onSave.mock.calls[0];
         expect(apiKey).toBe("");
     });
 });
