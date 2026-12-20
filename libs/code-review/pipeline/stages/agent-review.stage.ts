@@ -434,6 +434,8 @@ export interface ReviewPassShared {
 
 interface CallGraphBuild {
     callGraph: string;
+    /** Nodes/edges of the changed files, read from graph.json for ranking. */
+    callGraphJson?: { nodes: any[]; edges: any[] };
     failed: boolean;
     cause?: string;
 }
@@ -1411,6 +1413,11 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                     ? (pass.shared.callGraph ??= this.buildCallGraph(context))
                     : this.buildCallGraph(context));
                 callGraph = built.callGraph;
+                if (built.callGraphJson) {
+                    context = this.updateContext(context, (draft) => {
+                        draft.callGraphJson = built.callGraphJson;
+                    });
+                }
                 // Without a checkout the graph cannot build; that loss is
                 // already SANDBOX_UNAVAILABLE.
                 if (built.failed && hasCheckout) {
@@ -4182,7 +4189,16 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                           changedFiles,
                           baseBranch,
                       );
-            return { callGraph, failed: false };
+            // Ranking reads the graph.json the context build left in the
+            // sandbox. Mocks of an older service omit this method.
+            const callGraphJson = await this.graphContext.readGraphJson?.(
+                context.sandboxHandle,
+            );
+            return {
+                callGraph,
+                ...(callGraphJson ? { callGraphJson } : {}),
+                failed: false,
+            };
         } catch (err) {
             const cause = classifyCallGraphError(err);
             this.logger.warn({

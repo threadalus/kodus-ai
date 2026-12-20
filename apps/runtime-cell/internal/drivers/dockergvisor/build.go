@@ -456,13 +456,16 @@ func (d *Driver) builderRuntime() string {
 	return d.cfg.Runtime
 }
 
-// builderRuntimeFor is the runtime of one machine's build sections. The builder runs with seccomp (and, under runc,
-// AppArmor) unconfined and BuildKit's process sandbox off, which only gVisor makes safe: runc (a template host's, or
-// a bound host's workload runtime) is for a setup machine alone (MachineSpec.Setup: no PR code). Any other machine's
+// builderRuntimeFor is the runtime of one machine's build sections. A runc builder runs a setup machine's build
+// (MachineSpec.Setup: no PR code) on any host that gave one, and a pull request's only on a fleet host bound to one
+// org (BakeAdoptOrg): that VM serves the org alone and holds nothing of another (PrepareClaim refuses another org's
+// claim), its workload already runs under runc, and under runc the builder is rootless (a RUN step's root is an
+// unprivileged uid of the VM) with BuildKit's process sandbox on (dockercli.RunBuild), so a step sees no process but
+// its own. Gating it under gVisor cost a pull request 4 to 9 minutes of build (dev 2026-12-10). Anywhere else a PR
 // build runs under the machines' runtime, and is refused when that is runc too.
 func (d *Driver) builderRuntimeFor(machine string) (string, error) {
 	rt := d.builderRuntime()
-	if rt != "runc" || d.peek(machine).setup {
+	if rt != "runc" || d.peek(machine).setup || d.cfg.BakeAdoptOrg != "" {
 		return rt, nil
 	}
 	if d.cfg.Runtime != "runc" {
@@ -494,13 +497,14 @@ func (d *Driver) builderTrusted() bool {
 // limit, for the error of a build that passed it.
 func (d *Driver) buildRun(ctx context.Context, ref driver.MachineRef, b sandbox.Build, tag, network, resolv string, subnet netip.Prefix, secrets map[string]string, out string, push *dockercli.BuildPush) (dockercli.BuildRun, string, error) {
 	args := mirrorBuildArgs(b.Args, d.cfg)
-	parent, err := d.parentFor(ctx, ref)
+	group, err := d.groupFromHolder(ctx, ref)
 	if err != nil {
 		return dockercli.BuildRun{}, "", err
 	}
+	parent := group.parent
 	mem, cpus := d.limits(ref.MachineID)
 	lane, lanes := buildLane(ctx)
-	mem = laneMemory(mem, lanes)
+	mem = laneMemory(mem, lanes, parentMemMB(group))
 	dockerfileDir, err := declaredDockerfile(b, args, out)
 	if err != nil {
 		return dockercli.BuildRun{}, "", err
@@ -970,7 +974,7 @@ func (d *Driver) runBuildPhases(ctx context.Context, ref driver.MachineRef, b sa
 	timing = append(timing, facts.layerAttrs()...)
 	d.log().Info("build.timing", append(timing, facts.attrs()...)...)
 	if a.oom {
-		return "", ran, fmt.Errorf("%w: build %s passed %s (%w)", driver.ErrOutOfMemory, b.Service, a.mem, err)
+		return "", ran, &driver.BuildOOMError{Service: b.Service, Limit: a.mem, Err: err}
 	}
 	if err != nil {
 		return "", ran, fmt.Errorf("dockergvisor: build %s: %w", b.Service, err)
@@ -1122,7 +1126,7 @@ func (d *Driver) buildOnce(ctx context.Context, ref driver.MachineRef, b sandbox
 	d.logCacheReport(ref, b.Service, a.ran.Cache, a.steps.CacheImportError())
 	d.logBuildSteps(ref.MachineID, b.Service, a.ran, a.err)
 	a.daemon = d.logBuilderLog(ref.MachineID, b.Service, out, a.err)
-	a.oom = a.err != nil && !a.overDisk && ctx.Err() == nil && killedAtMemoryLimit(a.err)
+	a.oom = a.err != nil && !a.overDisk && ctx.Err() == nil && (killedAtMemoryLimit(a.err) || (!a.stalled && stepKilledForMemory(a.steps)))
 	return a, nil
 }
 
@@ -1261,7 +1265,7 @@ func (d *Driver) watchBuildDisk(ctx context.Context, out string, reg *registry.R
 				cancel(over)
 				return
 			}
-			if short := d.diskShort(ctx); short != nil {
+			if short := d.checkDiskMargin(ctx, false); short != nil {
 				d.writers.stopLargest(short, d.clock.Now(), 5*every)
 			}
 		}
@@ -1744,6 +1748,20 @@ func alsoTo(next, also func(string)) func(string) {
 func killedAtMemoryLimit(err error) bool {
 	code, ok := dockercli.ExitCode(err)
 	return ok && code == dockercli.ExitKilled
+}
+
+// stepKilledForMemory reports whether the step that failed had a process of
+// its command SIGKILLed while the builder itself lived on (prod 2026-12-16: a
+// webpack child under pnpm printed "Killed", the RUN exited 1, and the build
+// read as the project's own failure). The caller rules out the cell's own
+// stops (its context, the disk and stall watchers), so what is left is the
+// kernel's OOM killer at the builder's memory.
+func stepKilledForMemory(steps *buildprogress.Tracker) bool {
+	if steps == nil {
+		return false
+	}
+	f, failed := steps.Failure()
+	return failed && f.ProcessExit && (f.Killed || f.ExitCode == dockercli.ExitKilled)
 }
 
 // output is what a machine holds beyond its containers.

@@ -338,8 +338,9 @@ type Driver struct {
 	buildSlots chan struct{}
 	// dataRoot is Docker's data root, read once for the disk margin;
 	// writers the builds running, which the margin weighs (build.go).
-	dataRoot dataRootCache
-	writers  buildWriters
+	dataRoot    dataRootCache
+	bakeCleanup bakeReclaim
+	writers     buildWriters
 	// pinned is what a bake took from a clean setup machine
 	// (PinBakeSource) until the bake is done with it, past the machine's
 	// Destroy.
@@ -356,6 +357,8 @@ type Driver struct {
 	// remote is the build cache's store off the cell; nil: none.
 	remote    remoteCache
 	transfers remoteTransfers
+	// storeReach is whether each image store host answered lately (store_reach.go).
+	storeReach storeReach
 	// cacheManifest asks the registry for a cache reference's manifest (nil:
 	// dockercli.CacheManifestDigest); tests replace it.
 	cacheManifest func(ctx context.Context, ref string, insecure bool, token string) (string, error)
@@ -406,6 +409,8 @@ type testHooks struct {
 	syncCatalogDir func(*os.File) error
 	// dialRegistry dials a build's registry.
 	dialRegistry func(ctx context.Context, network, addr string) (net.Conn, error)
+	// dialStore dials the image store before a build uses its cache (storeReachable).
+	dialStore func(ctx context.Context, network, addr string) (net.Conn, error)
 	// buildDiskEvery is how often a running build's host directories are
 	// measured (watchBuildDisk); zero: defaultBuildDiskEvery.
 	buildDiskEvery time.Duration

@@ -107,7 +107,7 @@ export class InMemorySuiteRuns implements Pick<PgSuiteRuns, 'create' | 'get' | '
         return r && r.organizationId === organizationId ? r : null;
     }
     async latestForPr(organizationId: string, environmentId: string, prNumber: number, before?: Date) {
-        return [...this.runs.values()].filter((r) => r.mode !== 'shadow' && r.organizationId === organizationId && r.environmentId === environmentId && r.prNumber === prNumber && (!before || r.requestedAt.getTime() < before.getTime())).sort((a, b) => b.requestedAt.getTime() - a.requestedAt.getTime())[0] ?? null;
+        return [...this.runs.values()].filter((r) => r.mode !== 'shadow' && !r.benchmark && r.organizationId === organizationId && r.environmentId === environmentId && r.prNumber === prNumber && (!before || r.requestedAt.getTime() < before.getTime())).sort((a, b) => b.requestedAt.getTime() - a.requestedAt.getTime())[0] ?? null;
     }
     async markRunning(organizationId: string, suiteRunId: string) {
         const r = this.runs.get(suiteRunId);
@@ -378,9 +378,9 @@ export class InMemorySuiteQueue implements Pick<PgSuiteQueue, 'seed' | 'claimNex
         }
         return n;
     }
-    async claimNext(c: { organizationId: string; suiteRunId: string; shard: number; now: Date; leaseMs?: number; targetMs?: number; maxSpecs?: number }) {
+    async claimNext(c: { organizationId: string; suiteRunId: string; shard: number; now: Date; leaseMs?: number; targetMs?: number; maxSpecs?: number; unknownMs?: number }) {
         const queued = this.of(c.organizationId, c.suiteRunId).filter((r) => r.state === 'queued').sort((a, b) => a.priority - b.priority || b.weight - a.weight || (a.spec < b.spec ? -1 : 1));
-        const take = queued.slice(0, batchSize(queued, { targetMs: c.targetMs ?? QUEUE_BATCH_TARGET_MS, maxSpecs: c.maxSpecs ?? QUEUE_BATCH_MAX_SPECS }));
+        const take = queued.slice(0, batchSize(queued, { targetMs: c.targetMs ?? QUEUE_BATCH_TARGET_MS, maxSpecs: c.maxSpecs ?? QUEUE_BATCH_MAX_SPECS, ...(c.unknownMs !== undefined ? { unknownMs: c.unknownMs } : {}) }));
         for (const r of take) Object.assign(r, { state: 'claimed', claimedBy: c.shard, attempts: r.attempts + 1, leaseExpiresAt: c.now.getTime() + (c.leaseMs ?? QUEUE_LEASE_MS) });
         if (take.length > 0) this.pulls.push({ shard: c.shard, specs: take.map((r) => r.spec) });
         return take.map((r) => r.spec);
@@ -468,7 +468,7 @@ export class FakeSuiteDemand implements SuiteHostDemand {
 // ---- a fake cell that runs a suite command in fake time
 
 /** What one attempt of a spec does: passes, fails with an error line, or kills the runner process before it reports. */
-export type FakeAttempt = 'pass' | { fail: string } | 'crash' | 'omit';
+export type FakeAttempt = 'pass' | { fail: string; junitError?: boolean } | 'crash' | 'omit';
 export interface FakeSpec {
     /** How long the spec takes (default 20 s). */
     ms?: number;
@@ -682,11 +682,12 @@ export class FakeSuiteCell {
             if (outcome === 'omit') continue;
             const failed = typeof outcome === 'object';
             if (failed) proc.exitCode = 1;
+            const tag = failed && outcome.junitError ? 'error' : 'failure';
             const path = fileOf(spec);
             const seconds = ((plan.ms ?? 20_000) / 1000).toFixed(3);
             this.xml.set(
                 `${claim.claimId}|${path}`,
-                `<testsuites><testsuite name="${XML_ESC(spec)}" file="${XML_ESC(spec)}" tests="1" time="${seconds}"><testcase name="${XML_ESC(spec)} works" classname="works" time="${seconds}">${failed ? `<failure message="${XML_ESC(outcome.fail)}">${XML_ESC(outcome.fail)}</failure>` : ''}</testcase></testsuite></testsuites>`,
+                `<testsuites><testsuite name="${XML_ESC(spec)}" file="${XML_ESC(spec)}" tests="1" time="${seconds}"><testcase name="${XML_ESC(spec)} works" classname="works" time="${seconds}">${failed ? `<${tag} message="${XML_ESC(outcome.fail)}">${XML_ESC(outcome.fail)}</${tag}>` : ''}</testcase></testsuite></testsuites>`,
             );
             proc.files.push({ path, doneAt: t });
         }

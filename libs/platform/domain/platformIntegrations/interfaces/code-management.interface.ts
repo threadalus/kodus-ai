@@ -1,4 +1,5 @@
 import { Reaction } from '@libs/code-review/domain/codeReviewFeedback/enums/codeReviewCommentReaction.enum';
+import type { OwnApprovalState } from '@libs/platform/domain/platformIntegrations/types/codeManagement/own-approval-state';
 import { PullRequestState } from '@libs/core/domain/enums/pullRequestState.enum';
 import {
     FileChange,
@@ -166,6 +167,11 @@ export interface ICodeManagementService extends ICommonPlatformIntegrationServic
         repository: Partial<Repository>;
         prNumber: number;
         includeLabels?: boolean;
+        // Azure agent routing only. Approval snapshots must stay label-independent.
+        includeAgentLabels?: boolean;
+        // Only the state is read: skips extra lookups (Bitbucket Cloud full
+        // commit hashes) that would cost provider calls per PR.
+        stateOnly?: boolean;
     }): Promise<PullRequest | null>;
     getRepositories(params: {
         organizationAndTeamData: OrganizationAndTeamData;
@@ -377,6 +383,7 @@ export interface ICodeManagementService extends ICommonPlatformIntegrationServic
         repository: {
             id: string;
             name: string;
+            project?: { id?: string; name?: string };
         };
     }): Promise<any[]>;
 
@@ -396,6 +403,14 @@ export interface ICodeManagementService extends ICommonPlatformIntegrationServic
         repository: Partial<Repository>;
         prNumber: number;
     }): Promise<Set<string> | null>;
+
+    hasCurrentApproval?(params: {
+        organizationAndTeamData: OrganizationAndTeamData;
+        repository: { id: string; name: string; fullName?: string };
+        prNumber: number;
+        reviewNodeId: string;
+        headSha: string;
+    }): Promise<boolean | null>;
 
     getListOfValidReviews(params: {
         organizationAndTeamData: OrganizationAndTeamData;
@@ -472,6 +487,7 @@ export interface ICodeManagementService extends ICommonPlatformIntegrationServic
      * Optional: a provider without it cannot set up a Kody Runtime environment.
      */
     getDefaultBranchHead?(params: {
+        branch?: string;
         organizationAndTeamData: OrganizationAndTeamData;
         repository: { id: string; name: string; owner?: string };
     }): Promise<{ branch: string; sha: string } | null>;
@@ -486,6 +502,17 @@ export interface ICodeManagementService extends ICommonPlatformIntegrationServic
         base: string;
         head: string;
     }): Promise<{ mergeBase: string; behindBy: number } | null>;
+
+    /**
+     * The commit a submodule's gitlink pins at `path` in an exact commit, or
+     * null when that path is not a submodule there.
+     */
+    getSubmoduleAtRef?(params: {
+        organizationAndTeamData: OrganizationAndTeamData;
+        repository: { id: string; name: string; owner?: string; fullName?: string };
+        path: string;
+        ref: string;
+    }): Promise<{ sha: string } | null>;
 
     /**
      * One file's text at an exact commit (no branch fallback), or null when the
@@ -602,6 +629,20 @@ export interface ICodeManagementService extends ICommonPlatformIntegrationServic
         repository: Partial<Repository>;
         prNumber: number;
     }): Promise<PullRequestReviewState | null>;
+
+    /**
+     * Where Kody's own approval stands, and whether the host took it away on
+     * its own when the branch moved (#3101). Absent where the host's history
+     * cannot tell an automatic removal from a person's (Bitbucket Data Center).
+     */
+    getOwnApprovalState?(params: {
+        organizationAndTeamData: OrganizationAndTeamData;
+        repository: Partial<Repository>;
+        prNumber: number;
+        /** The head Kody last approved by our records, when a host's history
+         *  cannot show an approval Kody's account withdrew (Bitbucket Cloud). */
+        lastApprovedHeadSha?: string;
+    }): Promise<OwnApprovalState | null>;
 
     dismissOwnPullRequestApprovals?(params: {
         organizationAndTeamData: OrganizationAndTeamData;
