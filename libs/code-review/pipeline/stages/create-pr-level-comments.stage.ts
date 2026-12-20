@@ -118,6 +118,7 @@ export class CreatePrLevelCommentsStage extends BasePipelineStage<CodeReviewPipe
                 // (#2412). Kept out of the context: approval reads it.
                 let resultsToSave: any[] = [];
                 const promptReplyErrors: Error[] = [];
+                let deliveryError: Error | undefined;
 
                 try {
                     // Criar comentários para cada sugestão de nível de PR usando o commentManagerService
@@ -203,6 +204,10 @@ export class CreatePrLevelCommentsStage extends BasePipelineStage<CodeReviewPipe
                         comment: { type: 'pr_level', suggestion },
                         deliveryStatus: DeliveryStatus.FAILED,
                     }));
+                    deliveryError =
+                        error instanceof Error
+                            ? error
+                            : new Error(String(error));
                 }
 
                 let prLevelSuggestionsSaved = false;
@@ -283,6 +288,15 @@ export class CreatePrLevelCommentsStage extends BasePipelineStage<CodeReviewPipe
                             error,
                         });
                     }
+                    if (deliveryError) {
+                        draft.errors ??= [];
+                        draft.errors.push({
+                            stage: this.stageName,
+                            substage: 'pr-level-comment-delivery',
+                            severity: 'partial',
+                            error: deliveryError,
+                        });
+                    }
                     // Armazenar os resultados dos comentários de nível de PR
                     if (!draft.prLevelCommentResults) {
                         draft.prLevelCommentResults = [];
@@ -307,7 +321,7 @@ export class CreatePrLevelCommentsStage extends BasePipelineStage<CodeReviewPipe
                     },
                 });
 
-                return context;
+                return this.recordPartialDeliveryFailure(context, error);
             }
         } catch (error) {
             this.logger.error({
@@ -319,7 +333,23 @@ export class CreatePrLevelCommentsStage extends BasePipelineStage<CodeReviewPipe
                     prNumber: context.pullRequest.number,
                 },
             });
-            return context;
+            return this.recordPartialDeliveryFailure(context, error);
         }
+    }
+
+    private recordPartialDeliveryFailure(
+        context: CodeReviewPipelineContext,
+        error: unknown,
+    ): CodeReviewPipelineContext {
+        return this.updateContext(context, (draft) => {
+            draft.errors ??= [];
+            draft.errors.push({
+                stage: this.stageName,
+                substage: 'pr-level-comment-delivery',
+                severity: 'partial',
+                error:
+                    error instanceof Error ? error : new Error(String(error)),
+            });
+        });
     }
 }

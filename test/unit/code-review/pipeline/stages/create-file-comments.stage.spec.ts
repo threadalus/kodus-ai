@@ -171,15 +171,81 @@ describe('CreateFileCommentsStage', () => {
             expect(result.lastAnalyzedCommit).toBe('def456');
         });
 
+        it('records a partial error when posting throws before delivery statuses exist', async () => {
+            mockCommentManagerService.createLineComments.mockRejectedValue(
+                new Error('GitHub 503'),
+            );
+
+            const context = createBaseContext({
+                validSuggestions: [
+                    {
+                        id: 's1',
+                        relevantFile: 'test.ts',
+                        severity: 'high',
+                        relevantLinesStart: 10,
+                        relevantLinesEnd: 12,
+                    },
+                ],
+                changedFiles: [{ filename: 'test.ts' } as any],
+                errors: [],
+            });
+
+            const result = await (stage as any).executeStage(context);
+
+            expect(result.lineComments).toEqual([]);
+            expect(result.errors).toEqual([
+                expect.objectContaining({
+                    severity: 'partial',
+                    substage: 'file-comment-delivery',
+                }),
+            ]);
+        });
+
         it('groups comments for the same file together, critical → low within a file, files alphabetical', async () => {
             // Interleaved on purpose: mixing files and severities.
             const validSuggestions = [
-                { id: '1', relevantFile: 'z.ts', severity: 'low', relevantLinesStart: 5, relevantLinesEnd: 5 },
-                { id: '2', relevantFile: 'a.ts', severity: 'medium', relevantLinesStart: 10, relevantLinesEnd: 10 },
-                { id: '3', relevantFile: 'z.ts', severity: 'critical', relevantLinesStart: 20, relevantLinesEnd: 20 },
-                { id: '4', relevantFile: 'a.ts', severity: 'critical', relevantLinesStart: 1, relevantLinesEnd: 1 },
-                { id: '5', relevantFile: 'm.ts', severity: 'high', relevantLinesStart: 30, relevantLinesEnd: 30 },
-                { id: '6', relevantFile: 'a.ts', severity: 'low', relevantLinesStart: 50, relevantLinesEnd: 50 },
+                {
+                    id: '1',
+                    relevantFile: 'z.ts',
+                    severity: 'low',
+                    relevantLinesStart: 5,
+                    relevantLinesEnd: 5,
+                },
+                {
+                    id: '2',
+                    relevantFile: 'a.ts',
+                    severity: 'medium',
+                    relevantLinesStart: 10,
+                    relevantLinesEnd: 10,
+                },
+                {
+                    id: '3',
+                    relevantFile: 'z.ts',
+                    severity: 'critical',
+                    relevantLinesStart: 20,
+                    relevantLinesEnd: 20,
+                },
+                {
+                    id: '4',
+                    relevantFile: 'a.ts',
+                    severity: 'critical',
+                    relevantLinesStart: 1,
+                    relevantLinesEnd: 1,
+                },
+                {
+                    id: '5',
+                    relevantFile: 'm.ts',
+                    severity: 'high',
+                    relevantLinesStart: 30,
+                    relevantLinesEnd: 30,
+                },
+                {
+                    id: '6',
+                    relevantFile: 'a.ts',
+                    severity: 'low',
+                    relevantLinesStart: 50,
+                    relevantLinesEnd: 50,
+                },
             ] as any[];
 
             const context = createBaseContext({
@@ -194,14 +260,15 @@ describe('CreateFileCommentsStage', () => {
             await (stage as any).executeStage(context);
 
             const observedOrder = postedLineComments().map(
-                (c: any) => `${c.path}:${c.suggestion.id}/${c.suggestion.severity}`,
+                (c: any) =>
+                    `${c.path}:${c.suggestion.id}/${c.suggestion.severity}`,
             );
 
             expect(observedOrder).toEqual([
                 'a.ts:4/critical', // same file grouped, critical first
                 'a.ts:2/medium',
                 'a.ts:6/low',
-                'm.ts:5/high',     // files alphabetical after a.ts
+                'm.ts:5/high', // files alphabetical after a.ts
                 'z.ts:3/critical', // z.ts last, critical before low
                 'z.ts:1/low',
             ]);
@@ -209,9 +276,27 @@ describe('CreateFileCommentsStage', () => {
 
         it('falls back to file-alphabetical order when severities are missing or unknown', async () => {
             const validSuggestions = [
-                { id: '1', relevantFile: 'b.ts', severity: 'weird' as any, relevantLinesStart: 1, relevantLinesEnd: 1 },
-                { id: '2', relevantFile: 'a.ts', severity: undefined as any, relevantLinesStart: 1, relevantLinesEnd: 1 },
-                { id: '3', relevantFile: 'a.ts', severity: 'high', relevantLinesStart: 2, relevantLinesEnd: 2 },
+                {
+                    id: '1',
+                    relevantFile: 'b.ts',
+                    severity: 'weird' as any,
+                    relevantLinesStart: 1,
+                    relevantLinesEnd: 1,
+                },
+                {
+                    id: '2',
+                    relevantFile: 'a.ts',
+                    severity: undefined as any,
+                    relevantLinesStart: 1,
+                    relevantLinesEnd: 1,
+                },
+                {
+                    id: '3',
+                    relevantFile: 'a.ts',
+                    severity: 'high',
+                    relevantLinesStart: 2,
+                    relevantLinesEnd: 2,
+                },
             ] as any[];
 
             const context = createBaseContext({
@@ -269,10 +354,26 @@ describe('CreateFileCommentsStage', () => {
     describe('saving discarded suggestions to database', () => {
         it('persists every discarded suggestion, whatever the reason, when none is valid', async () => {
             const discardedSuggestions = [
-                { id: 's1', relevantFile: 'test.ts', priorityStatus: 'discarded-by-code-diff' },
-                { id: 's2', relevantFile: 'test.ts', priorityStatus: 'discarded-by-severity' },
-                { id: 's3', relevantFile: 'test.ts', priorityStatus: 'discarded-by-safeguard' },
-                { id: 's4', relevantFile: 'test.ts', priorityStatus: 'discarded-by-kody-fine-tuning' },
+                {
+                    id: 's1',
+                    relevantFile: 'test.ts',
+                    priorityStatus: 'discarded-by-code-diff',
+                },
+                {
+                    id: 's2',
+                    relevantFile: 'test.ts',
+                    priorityStatus: 'discarded-by-severity',
+                },
+                {
+                    id: 's3',
+                    relevantFile: 'test.ts',
+                    priorityStatus: 'discarded-by-safeguard',
+                },
+                {
+                    id: 's4',
+                    relevantFile: 'test.ts',
+                    priorityStatus: 'discarded-by-kody-fine-tuning',
+                },
             ] as any[];
 
             const context = createBaseContext({
@@ -291,12 +392,14 @@ describe('CreateFileCommentsStage', () => {
             const unusedSuggestions =
                 mockPullRequestService.aggregateAndSaveDataStructure.mock
                     .calls[0][4];
-            expect(unusedSuggestions.map((s: any) => s.priorityStatus)).toEqual([
-                'discarded-by-code-diff',
-                'discarded-by-severity',
-                'discarded-by-safeguard',
-                'discarded-by-kody-fine-tuning',
-            ]);
+            expect(unusedSuggestions.map((s: any) => s.priorityStatus)).toEqual(
+                [
+                    'discarded-by-code-diff',
+                    'discarded-by-severity',
+                    'discarded-by-safeguard',
+                    'discarded-by-kody-fine-tuning',
+                ],
+            );
         });
     });
 
@@ -317,6 +420,12 @@ describe('CreateFileCommentsStage', () => {
 
             // Should return context with empty comments, not crash
             expect(result.lineComments).toHaveLength(0);
+            expect(result.errors).toEqual([
+                expect.objectContaining({
+                    severity: 'partial',
+                    substage: 'file-comment-delivery',
+                }),
+            ]);
         });
     });
 
@@ -361,18 +470,40 @@ describe('CreateFileCommentsStage', () => {
         it('keeps added-line comments, snaps context-in-span onto the added line, discards context-only', async () => {
             const validSuggestions = [
                 // anchor already on the added line → kept as-is.
-                { id: 'added', relevantFile: 'Invoice.php', severity: 'high', relevantLinesStart: 1032, relevantLinesEnd: 1032 },
+                {
+                    id: 'added',
+                    relevantFile: 'Invoice.php',
+                    severity: 'high',
+                    relevantLinesStart: 1032,
+                    relevantLinesEnd: 1032,
+                },
                 // single context line, added line outside its span → discarded.
-                { id: 'context', relevantFile: 'Invoice.php', severity: 'high', relevantLinesStart: 1035, relevantLinesEnd: 1035 },
+                {
+                    id: 'context',
+                    relevantFile: 'Invoice.php',
+                    severity: 'high',
+                    relevantLinesStart: 1035,
+                    relevantLinesEnd: 1035,
+                },
                 // multi-line span [1030,1034] covering the added line → snapped to 1032.
-                { id: 'snap', relevantFile: 'Invoice.php', severity: 'high', relevantLinesStart: 1030, relevantLinesEnd: 1034 },
+                {
+                    id: 'snap',
+                    relevantFile: 'Invoice.php',
+                    severity: 'high',
+                    relevantLinesStart: 1030,
+                    relevantLinesEnd: 1034,
+                },
             ] as any[];
 
             const context = createBaseContext({
                 platformType: PlatformType.GITLAB,
                 validSuggestions,
                 changedFiles: [
-                    { filename: 'Invoice.php', status: 'modified', patch: DOCBLOCK_PATCH } as any,
+                    {
+                        filename: 'Invoice.php',
+                        status: 'modified',
+                        patch: DOCBLOCK_PATCH,
+                    } as any,
                 ],
             });
 
@@ -405,9 +536,21 @@ describe('CreateFileCommentsStage', () => {
         it('does not double-persist a discarded suggestion — it is removed from the prioritized list (no phantom failed)', async () => {
             const validSuggestions = [
                 // kept: anchor on the added line.
-                { id: 'added', relevantFile: 'Invoice.php', severity: 'high', relevantLinesStart: 1032, relevantLinesEnd: 1032 },
+                {
+                    id: 'added',
+                    relevantFile: 'Invoice.php',
+                    severity: 'high',
+                    relevantLinesStart: 1032,
+                    relevantLinesEnd: 1032,
+                },
                 // discarded: single context line, no added line in span.
-                { id: 'context', relevantFile: 'Invoice.php', severity: 'high', relevantLinesStart: 1035, relevantLinesEnd: 1035 },
+                {
+                    id: 'context',
+                    relevantFile: 'Invoice.php',
+                    severity: 'high',
+                    relevantLinesStart: 1035,
+                    relevantLinesEnd: 1035,
+                },
             ] as any[];
 
             // Passthrough so we can inspect exactly which suggestions reach
@@ -420,7 +563,11 @@ describe('CreateFileCommentsStage', () => {
                 platformType: PlatformType.GITLAB,
                 validSuggestions,
                 changedFiles: [
-                    { filename: 'Invoice.php', status: 'modified', patch: DOCBLOCK_PATCH } as any,
+                    {
+                        filename: 'Invoice.php',
+                        status: 'modified',
+                        patch: DOCBLOCK_PATCH,
+                    } as any,
                 ],
             });
 
@@ -434,9 +581,9 @@ describe('CreateFileCommentsStage', () => {
 
             // The discarded suggestion must NOT be persisted as prioritized
             // (that path would stamp it FAILED — the duplicate bug).
-            expect(
-                prioritized.some((s: any) => s.id === 'context'),
-            ).toBe(false);
+            expect(prioritized.some((s: any) => s.id === 'context')).toBe(
+                false,
+            );
             // The kept one stays prioritized.
             expect(prioritized.some((s: any) => s.id === 'added')).toBe(true);
 
@@ -452,14 +599,24 @@ describe('CreateFileCommentsStage', () => {
 
         it('leaves GitHub untouched — a context-line comment is still posted as-is', async () => {
             const validSuggestions = [
-                { id: 'context', relevantFile: 'Invoice.php', severity: 'high', relevantLinesStart: 1035, relevantLinesEnd: 1035 },
+                {
+                    id: 'context',
+                    relevantFile: 'Invoice.php',
+                    severity: 'high',
+                    relevantLinesStart: 1035,
+                    relevantLinesEnd: 1035,
+                },
             ] as any[];
 
             const context = createBaseContext({
                 platformType: PlatformType.GITHUB,
                 validSuggestions,
                 changedFiles: [
-                    { filename: 'Invoice.php', status: 'modified', patch: DOCBLOCK_PATCH } as any,
+                    {
+                        filename: 'Invoice.php',
+                        status: 'modified',
+                        patch: DOCBLOCK_PATCH,
+                    } as any,
                 ],
             });
 

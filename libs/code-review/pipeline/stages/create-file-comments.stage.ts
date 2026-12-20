@@ -293,8 +293,20 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
                 },
             });
 
-            // Em caso de erro, retorna contexto com valores padrão
+            // Delivery never produced per-comment statuses, so the finish
+            // path cannot see FAILED rows. Record a partial error so the
+            // check and execution do not stay SUCCESS.
             return this.updateContext(context, (draft) => {
+                draft.errors ??= [];
+                draft.errors.push({
+                    stage: this.stageName,
+                    substage: 'file-comment-delivery',
+                    severity: 'partial',
+                    error:
+                        error instanceof Error
+                            ? error
+                            : new Error(String(error)),
+                });
                 draft.lineComments = [];
                 draft.lastAnalyzedCommit = null;
             });
@@ -610,10 +622,7 @@ export class CreateFileCommentsStage extends BasePipelineStage<CodeReviewPipelin
                     repositoryName: repository?.name,
                 },
             });
-            return {
-                lastAnalyzedCommit: lastAnalyzedCommitFromContext,
-                commentResults: [],
-            };
+            throw error;
         }
     }
 
