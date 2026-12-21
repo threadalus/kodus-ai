@@ -1,4 +1,8 @@
 import { connectionCacheScope } from '@libs/integrations/domain/integrations/utils/connection-cache-scope';
+import {
+    gitlabOwnApprovalState,
+    type OwnApprovalState,
+} from '@libs/platform/domain/platformIntegrations/types/codeManagement/own-approval-state';
 import { isTransientProviderError } from './transient-provider-error';
 import { buildGitlabLineRange } from '@libs/common/utils/gitlab-line-range';
 import { withChangeRequestExitNote } from '@libs/common/utils/codeManagement/changeRequestNote';
@@ -31,7 +35,12 @@ import {
     RepositoryTreeSchema,
 } from '@gitbeaker/rest';
 import { is429Error } from '@libs/core/infrastructure/http/rate-limit-retry';
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import {
+    BadRequestException,
+    ConflictException,
+    Inject,
+    Injectable,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ModuleRef } from '@nestjs/core';
 import {
@@ -1351,6 +1360,11 @@ export class GitlabService implements Omit<
                 platform: PlatformType.GITLAB,
             });
 
+            if (!integration && params.expectedRepositories) {
+                throw new ConflictException(
+                    'Git connection no longer available.',
+                );
+            }
             if (!integration) {
                 return;
             }
@@ -1361,6 +1375,9 @@ export class GitlabService implements Omit<
                 integration?.uuid,
                 params.organizationAndTeamData,
                 params.type,
+                ...(params.expectedRepositories
+                    ? [params.expectedRepositories]
+                    : []),
             );
 
             // Deliberately not awaited (webhook creation must not block the
@@ -1381,6 +1398,7 @@ export class GitlabService implements Omit<
                 }).catch(() => undefined);
             }
         } catch (err) {
+            if (err instanceof ConflictException) throw err;
             throw new BadRequestException(err);
         }
     }
@@ -4256,6 +4274,7 @@ export class GitlabService implements Omit<
 
     async countReactions(params: any) {
         const { comments, pr, organizationAndTeamData } = params;
+        const summaryIds = new Set(params.summaryIds);
 
         const gitlabAuthDetail = await this.getAuthDetails(
             organizationAndTeamData,
@@ -4273,7 +4292,7 @@ export class GitlabService implements Omit<
                         // Whatever is still queued when the first rate-limit
                         // lands would hit the same exhausted bucket, so it
                         // drains without issuing a request.
-                        if (rateLimited) {
+                        if (rateLimited || params.signal?.aborted) {
                             return comment;
                         }
 
@@ -4361,7 +4380,12 @@ export class GitlabService implements Omit<
                     thumbsUp: 0,
                     thumbsDown: 0,
                 };
-                return reactions.thumbsUp > 0 || reactions.thumbsDown > 0;
+                return (
+                    reactions.thumbsUp > 0 ||
+                    reactions.thumbsDown > 0 ||
+                    (comment.notes[0].reactions &&
+                        (summaryIds.has(comment.id) || summaryIds.has(comment.notes[0].id)))
+                );
             })
             .map((comment) => ({
                 reactions: comment.notes[0].reactions || {
@@ -4919,6 +4943,60 @@ export class GitlabService implements Omit<
                 metadata: {
                     repository: params.repository,
                     prNumber: params.prNumber,
+                },
+            });
+            return null;
+        }
+    }
+
+    /** Whether GitLab reset Kody's approval on a push (#3101). */
+    async getOwnApprovalState(params: {
+        organizationAndTeamData: OrganizationAndTeamData;
+        repository: Partial<Repository>;
+        prNumber: number;
+    }): Promise<OwnApprovalState | null> {
+        const { organizationAndTeamData, repository, prNumber } = params;
+        if (!repository?.id || !prNumber) return null;
+        try {
+            const gitlabAPI = this.instanceGitlabApi(
+                await this.getAuthDetails(organizationAndTeamData),
+            );
+            const [approvalSettings, currentUser] = await Promise.all([
+                gitlabAPI.MergeRequestApprovals.showConfiguration(
+                    repository.id,
+                    { mergerequestIId: prNumber },
+                ),
+                gitlabAPI.Users.showCurrentUser(),
+            ]);
+            // No list is no evidence either way: the state stays unknown.
+            if (
+                !Array.isArray(approvalSettings?.approved_by) ||
+                currentUser?.id === undefined
+            )
+                return null;
+            const approvedByKody = approvalSettings.approved_by.some(
+                (approval) => approval?.user?.id === currentUser.id,
+            );
+            if (approvedByKody) return 'approved';
+            const notes = await gitlabAPI.MergeRequestNotes.all(
+                repository.id,
+                prNumber,
+                { sort: 'asc', orderBy: 'created_at' },
+            );
+            return gitlabOwnApprovalState({
+                approvedByKody,
+                kody: { id: currentUser.id, username: currentUser.username },
+                notes,
+            });
+        } catch (error) {
+            this.logger.warn({
+                message: `Could not read Kody's approval history on MR!${prNumber}`,
+                context: GitlabService.name,
+                error,
+                metadata: {
+                    organizationAndTeamData,
+                    repositoryId: repository.id,
+                    prNumber,
                 },
             });
             return null;
@@ -6058,6 +6136,7 @@ export class GitlabService implements Omit<
      * empty project.
      */
     async getDefaultBranchHead(params: {
+        branch?: string;
         organizationAndTeamData: OrganizationAndTeamData;
         repository: { id: string; name: string; owner?: string };
     }): Promise<{ branch: string; sha: string } | null> {
@@ -6065,8 +6144,7 @@ export class GitlabService implements Omit<
             await this.getAuthDetails(params.organizationAndTeamData),
         );
         try {
-            const project = await gitlabAPI.Projects.show(params.repository.id);
-            const branch = project?.default_branch;
+            const branch = params.branch ?? (await gitlabAPI.Projects.show(params.repository.id))?.default_branch;
             if (!branch) return null;
             const head = await gitlabAPI.Branches.show(
                 params.repository.id,

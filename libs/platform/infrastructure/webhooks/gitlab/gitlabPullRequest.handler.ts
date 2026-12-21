@@ -17,7 +17,7 @@ import {
     hasReviewMarker,
     isForceReviewCommand,
     isKodyMentionNonReview,
-    isRuntimeAllCommand,
+    runtimeCommandOptions,
     isRuntimeCommand,
     isReviewCommand,
     parseReviewDirective,
@@ -54,15 +54,17 @@ import {
 
 /** GitLab's project and group access token users (`project_<id>_bot_<hex>`), the bot accounts a webhook names. */
 const GITLAB_BOT_USERNAME = /^(?:project|group)_\d+_bot(?:_[0-9a-f]+)?$/i;
-const FULL_SHA = /^[0-9a-f]{40}$/;
-const ZERO_SHA = /^0{40}$/;
+import { gitlabDefaultBranchPushOf } from './default-branch-push';
+export { gitlabDefaultBranchPushOf } from './default-branch-push';
 
 /**
  * The Runtime event of a `Merge Request Hook`, or none: open, reopen, close,
  * merge (a closed PR to the Runtime), an update with a new head commit
  * (`synchronize`), and draft to ready (`ready_for_review`).
  */
-export function gitlabRuntimeEventOf(payload: any): RuntimePullRequestEvent | undefined {
+export function gitlabRuntimeEventOf(
+    payload: any,
+): RuntimePullRequestEvent | undefined {
     const attributes = payload?.object_attributes ?? {};
     switch (attributes.action) {
         case 'open':
@@ -84,26 +86,6 @@ export function gitlabRuntimeEventOf(payload: any): RuntimePullRequestEvent | un
         default:
             return undefined;
     }
-}
-
-/** The branch of a push to the project's default branch, with its new head; null for any other push or a deleted branch. */
-export function gitlabDefaultBranchPushOf(
-    event: string,
-    payload: any,
-): { branch: string; after: string } | null {
-    if (event !== 'Push Hook') return null;
-    const defaultBranch = payload?.project?.default_branch;
-    const after = String(payload?.after ?? '').toLowerCase();
-    if (
-        typeof defaultBranch !== 'string' ||
-        !defaultBranch ||
-        payload?.ref !== `refs/heads/${defaultBranch}` ||
-        !FULL_SHA.test(after) ||
-        ZERO_SHA.test(after)
-    ) {
-        return null;
-    }
-    return { branch: defaultBranch, after };
 }
 
 const labelTitles = (labels: unknown): string[] =>
@@ -212,12 +194,15 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
         if (params.platformType !== PlatformType.GITLAB) {
             return false;
         }
-        // A push matters only to the Runtime, and only on the default branch
-        // (an environment's setup, R6).
+        // Runtime filters candidates by membership and configured branch before recording.
         if (params.event === 'Push Hook') {
             return (
                 !!this.runtimeGate &&
-                gitlabDefaultBranchPushOf(params.event, params.payload) !== null
+                gitlabDefaultBranchPushOf(
+                    params.event,
+                    params.payload,
+                    !!this.runtimeGate?.shouldRecordPush,
+                ) !== null
             );
         }
         return ['Merge Request Hook', 'Note Hook'].includes(params.event);
@@ -307,8 +292,23 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                 context.organizationAndTeamData,
             );
 
+            const triggersReview =
+                this.shouldTriggerCodeReviewForGitLab(payload);
+
+            // A reopen starts no review, but the stored MR must open again.
+            // When it also triggers one (new commits), that path saves it.
+            if (
+                !triggersReview &&
+                payload?.object_attributes?.action === 'reopen'
+            ) {
+                await this.savePullRequestUseCase.execute({
+                    ...params,
+                    organizationAndTeamData: context.organizationAndTeamData,
+                });
+            }
+
             // Check if we should trigger code review based on the MR action
-            if (this.shouldTriggerCodeReviewForGitLab(payload)) {
+            if (triggersReview) {
                 await this.savePullRequestUseCase.execute({
                     ...params,
                     organizationAndTeamData: context?.organizationAndTeamData,
@@ -832,11 +832,13 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
     }
 
     private isBotUser(user: any, botUsername?: string): boolean {
-        const username = typeof user?.username === 'string' ? user.username : '';
+        const username =
+            typeof user?.username === 'string' ? user.username : '';
         return (
             user?.bot === true ||
             GITLAB_BOT_USERNAME.test(username) ||
-            (!!botUsername && username.toLowerCase() === botUsername.toLowerCase())
+            (!!botUsername &&
+                username.toLowerCase() === botUsername.toLowerCase())
         );
     }
 
@@ -906,23 +908,34 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                     : {}),
             },
             commentId: payload?.object_attributes?.id,
-            ...(isRuntimeAllCommand(body) ? { flows: true as const } : {}),
+            ...runtimeCommandOptions(body),
             correlationId: params.correlationId,
         });
     }
 
-    /** A push to the project's default branch, for the Runtime (R6). */
+    /** Forward a candidate push to the Runtime gate. */
     private async recordDefaultBranchPushForRuntime(
         params: IWebhookEventParams,
     ): Promise<void> {
-        const push = gitlabDefaultBranchPushOf(params.event, params.payload);
+        const push = gitlabDefaultBranchPushOf(
+            params.event,
+            params.payload,
+            !!this.runtimeGate?.shouldRecordPush,
+        );
         const repository = this.runtimeRepositoryOf(params.payload);
-        if (!this.runtime.enabled || !push || !repository.id || !repository.name) {
+        if (
+            !this.runtime.enabled ||
+            !push ||
+            !repository.id ||
+            !repository.name
+        ) {
             return;
         }
         await this.runtime.recordDefaultBranchPush({
             platform: PlatformType.GITLAB,
             repository,
+            defaultBranch:
+                push.branch === params.payload?.project?.default_branch,
             branch: push.branch,
             headSha: push.after,
             correlationId: params.correlationId,

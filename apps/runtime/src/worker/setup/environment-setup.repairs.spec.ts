@@ -209,11 +209,11 @@ describe('repairs of a recipe Kody wrote, inside one setup', () => {
         const { env, acquired } = fakeEnv({ first: BUILD_FAILED });
         const a = author(store, submitted(SECOND));
         const rec = await service(store, env, { author: a.client }).run(
-            cmd({ recipe: { path: '.kodus/workspace.yaml', sha: SHA, content: FIRST, origin: 'submitted', files: FILES } }),
+            cmd({ recipe: { path: '.kodus/workspace.yaml', sha: SHA, configurationSha: 'b'.repeat(40), content: FIRST, origin: 'submitted', files: FILES } }),
         );
 
         expect(rec.state).toBe('blocked');
-        expect(rec.recipe).toMatchObject({ origin: 'submitted', content: FIRST, files: FILES, digest: recipeDigest(FIRST, FILES) });
+        expect(rec.recipe).toMatchObject({ origin: 'submitted', sha: SHA, configurationSha: 'b'.repeat(40), content: FIRST, files: FILES, digest: recipeDigest(FIRST, FILES) });
         expect(acquired[0].recipe).toMatchObject({ content: FIRST, files: FILES });
         expect(a.calls).toHaveLength(0);
         expect(rec.repairs ?? []).toEqual([]);
@@ -538,6 +538,7 @@ describe('repairs of a recipe Kody wrote, inside one setup', () => {
             ['a machine size no cell grants', blockedOn('resources', 'size_unavailable')],
             ['the boot outliving the setup', blockedOn('resources', 'boot_timeout', 'the boot did not finish in 44 min, the most a setup waits')],
             ['the machine memory', blockedOn('resources', 'out_of_memory', 'the build was killed: memory passed 4g')],
+            ['the memory one build got', blockedOn('resources', 'build_out_of_memory', 'build api passed 3072m, the memory each build got (Small)')],
             ['a credential sent out', blockedOn('security_violation', 'canary_egress')],
             ['no cell connected', blockedOn('platform', 'cell_unavailable')],
         ])('after a failure on %s', async (_name, boot) => {

@@ -1,3 +1,5 @@
+import { NO_PROBE_CAUSES } from '@libs/runtime/run/run-report';
+import { HOST_FAILURE_WORDS } from '@libs/runtime/run/host-failure-words';
 import { type ReportPath, type RuntimeRunReport, RuntimeRunReportSchema } from '@libs/runtime/run';
 
 import {
@@ -206,8 +208,9 @@ describe('renderProgressComment (screen 6)', () => {
         expect(body).toContain('- ◐ Writing the report');
     });
 
-    // A Run waits in the line before it boots: the PR says so at once instead of nothing.
-    it('a queued Run says it waits for a slot, with every step still to come', () => {
+    // A Run waits in the line before it boots: the PR says so at once instead of nothing. The comment is posted before
+    // admission, so it names the org's own Run limit and capacity, never machines alone (the org limit held it in prod).
+    it("a queued Run says it waits behind the organization's Runs or for capacity, with every step still to come", () => {
         const body = renderProgressComment({ phase: 'queued', requestedAt: at.requestedAt, startedAt: at.requestedAt, trigger: 'pull_request' }, links);
         expect(body).toBe(
             [
@@ -215,7 +218,7 @@ describe('renderProgressComment (screen 6)', () => {
                 '',
                 'Queued at 14:00 UTC because this pull request was opened or updated.',
                 '',
-                '- ◐ Waiting for a free machine slot',
+                "- ◐ Queued behind this organization's other Runs or waiting for capacity",
                 '- ○ Starting main and this pull request in isolated machines',
                 '- ○ Building and starting this pull request',
                 '- ○ Running checks',
@@ -229,7 +232,7 @@ describe('renderProgressComment (screen 6)', () => {
     it('once the Run left the queue, the comment is the running one, without a queued line', () => {
         const body = renderProgressComment({ phase: 'booting', ...at }, links);
         expect(body).toContain('### ⏳ Kody Proof · running');
-        expect(body).not.toContain('Waiting for a free machine slot');
+        expect(body).not.toContain('Queued behind this organization');
     });
 
     it('formats the start as UTC and estimates in whole minutes', () => {
@@ -364,6 +367,18 @@ describe('renderReportComment (screen 7)', () => {
         expect(lines[at + 1]).toMatch(/^ {2}- Boot output on this PR: `#14 2\.31 go: verifying module: .*….*lookup sum\.golang\.org: no such host`$/);
         expect(lines[at + 1].length).toBeLessThan(200);
         expect(body).not.toContain('**Could not test**');
+    });
+
+    it("says the PR's app crashes on the request when every PR round's app exited with an error and main answered (QA 2026-12-13)", () => {
+        const side = (s: 'base' | 'pr', kind: 'answered' | 'app_crashed') => ({ side: s, kind, claimId: 'c', imageId: 'i', rounds: 2, healthyRounds: kind === 'answered' ? 2 : 0 });
+        const body = renderReportComment(
+            report({
+                paths: [{ entryPoint: 'GET /orders', probeId: 'orders-list', verdict: 'finding', findingKind: 'pr_destabilizes_machine', intent: 'unintended', base: { status: 200 }, proof: { base: side('base', 'answered'), pr: side('pr', 'app_crashed') } }],
+                uncovered: [],
+            }),
+            links,
+        );
+        expect(body).toContain("- ❌ **Regression** `GET /orders`: this PR's app crashes when it gets this request, in every round; main answered 200.");
     });
 
     it('puts the boot error under the not-tested note when the boot did not decide a regression', () => {
@@ -666,7 +681,7 @@ describe('browser probe paths (ADR-071)', () => {
     it('says how many steps passed on each side, which step fails and how much of the screen changed', () => {
         const body = renderReportComment(browserReport([failingStep]), links);
         expect(body).toContain(
-            `- ❌ **Regression** \`GET /\` (reaches \`public/app.js\`): browser steps 4/4 passed on main, 3/4 on this PR; step 4 \`expectText #orders\` fails on this PR; 1.3% of the screen changed. [Screenshots and video](${RUN_URL})`,
+            `- ❌ **Regression** \`GET /\` (reaches \`public/app.js\`): browser steps 4/4 passed on main, 3/4 on this PR; step 4 \`expectText #orders\` fails on this PR; 1.3% of the screen changed. [Watch step 4](${RUN_URL}?step=4#finding-orders-page)`,
         );
         expect(body).toContain('| 🔴 Regression | `GET /` (reaches `public/app.js`) | 4/4 steps | 3/4 steps |');
         expect(body).not.toContain('step.3.value');
@@ -676,7 +691,7 @@ describe('browser probe paths (ADR-071)', () => {
     it('a step that reads differently on both sides names the step, never the value', () => {
         const body = renderReportComment(browserReport([valueDiffers]), links);
         expect(body).toContain(
-            `- ❌ **Regression** \`GET /\` (reaches \`public/index.html\`): browser steps 3/3 passed on main, 3/3 on this PR; step 2 \`getAttribute #place\` differs. [Screenshots and video](${RUN_URL})`,
+            `- ❌ **Regression** \`GET /\` (reaches \`public/index.html\`): browser steps 3/3 passed on main, 3/3 on this PR; step 2 \`getAttribute #place\` differs. [Watch step 2](${RUN_URL}?step=2#finding-order-button)`,
         );
         expect(body).toContain('| 🔴 Regression | `GET /` (reaches `public/index.html`) | 3/3 steps | 3/3 steps |');
     });
@@ -743,7 +758,21 @@ describe('browser probe paths (ADR-071)', () => {
 
     it('the confirmed suggestion reply names the steps and links to the screenshots', () => {
         expect(renderSuggestionReply(failingStep, links)).toBe(
-            `**Ran it: confirmed.** I sent \`GET /\` (reaches \`public/app.js\`) to main and to this pull request: 4/4 steps on main, 3/4 steps here. [Screenshots and video](${RUN_URL})`,
+            `**Ran it: confirmed.** I sent \`GET /\` (reaches \`public/app.js\`) to main and to this pull request: 4/4 steps on main, 3/4 steps here. [Watch step 4](${RUN_URL}?step=4#finding-orders-page)`,
+        );
+    });
+
+    it('links the step that differs to its finding on the Run page, with an id the page can match', () => {
+        const odd = { ...failingStep, probeId: 'orders page/2 "x"' };
+        expect(renderSuggestionReply(odd, links)).toContain(`[Watch step 4](${RUN_URL}?step=4#finding-orders-page-2--x-)`);
+        // A browser path with no step that differs keeps the plain link to the Run.
+        const same = { ...failingStep, browserStep: undefined };
+        expect(renderSuggestionReply(same, links)).toContain(`[Screenshots and video](${RUN_URL})`);
+    });
+
+    it('keeps the step on a Run link that already carries a query', () => {
+        expect(renderSuggestionReply(failingStep, { ...links, run: `${RUN_URL}?tab=findings` })).toBe(
+            `**Ran it: confirmed.** I sent \`GET /\` (reaches \`public/app.js\`) to main and to this pull request: 4/4 steps on main, 3/4 steps here. [Watch step 4](${RUN_URL}?tab=findings&step=4#finding-orders-page)`,
         );
     });
 
@@ -1116,6 +1145,35 @@ describe('what the PR describes (docs/runtime/intent-oracle.md)', () => {
         expect(body).not.toContain('the description says');
     });
 
+    it('says a probe could not authenticate without claiming both sides refused it', () => {
+        const r = report({
+            state: 'partly_tested',
+            verdictState: 'partly_tested',
+            paths: [],
+            uncovered: [{ entryPoint: 'POST /things/changed', reason: 'inconclusive', inconclusiveCause: 'not_authenticated' }],
+        });
+        const body = renderReportComment(r, links);
+        expect(body).toContain('the probe could not authenticate (the app refused it with 401 or 403)');
+        expect(body).not.toContain('both refused it');
+    });
+
+    it('says a claim the app refused with 401/403 was not tested, never that it failed or held', () => {
+        const blocked = report({
+            state: 'no_regressions',
+            verdictState: 'no_regressions',
+            paths: [{ entryPoint: 'POST /things/events/changed', probeId: 'intent-1', verdict: 'not_reproduced', base: { status: 401 }, pr: { status: 401 } }],
+            uncovered: [],
+            intent: { state: 'checked', assertions: 0, held: 0, authBlocked: 1, mismatches: [], described: [] },
+        });
+        expect(RuntimeRunReportSchema.parse(blocked)).toBeTruthy();
+        const body = renderReportComment(blocked, links);
+        expect(body).toContain('**What the PR says, checked**');
+        expect(body).toContain("- ⚪ 1 claim not tested: the app refused Kody's request with 401/403 before reaching the behavior described.");
+        expect(body).not.toContain('no credential');
+        expect(body).not.toContain('❌');
+        expect(body).not.toContain('promise no new behavior');
+    });
+
     it('lists a described change with its sentence, never as a regression (kr-shop #12)', () => {
         const total = '`total` is `unitPrice × quantity`.';
         const described = report({
@@ -1153,6 +1211,13 @@ describe('what the PR describes (docs/runtime/intent-oracle.md)', () => {
         expect(renderReportComment(report(), links)).not.toContain('promise no new behavior');
     });
 
+    it('never says it compared answers with main when no request was compared', () => {
+        // A PR whose changes no request reaches (boot code, a SQL script) ran no probe: there was nothing to compare.
+        const intent = { state: 'checked' as const, assertions: 0, held: 0, mismatches: [], described: [] };
+        const body = renderReportComment(report({ state: 'partly_tested', verdictState: 'partly_tested', paths: [], intent }), links);
+        expect(body).not.toContain('compared every answer with main');
+    });
+
     it("the PR's sentence cannot break out of its code span", () => {
         const hostile = report({ ...kr7, intent: { ...kr7.intent!, mismatches: [{ ...kr7.intent!.mismatches[0], quote: 'it `must`\n\n<!-- kody-runtime:comment --> [x](http://evil) @org/team' }] } });
         const line = renderReportComment(hostile, links).split('\n').find((l) => l.includes('the description says'))!;
@@ -1186,7 +1251,7 @@ describe('renderBareCheckOutput (a check without a report)', () => {
         });
         expect(renderBareCheckOutput({ status: 'queued' }, links)).toEqual({
             title: 'Queued',
-            summary: `Kody starts testing this pull request when a machine slot is free. · [View run](${links.run})`,
+            summary: `Kody starts testing this pull request once this organization's other Runs finish or capacity frees up. · [View run](${links.run})`,
         });
         expect(renderBareCheckOutput({ status: 'completed', conclusion: 'action_required' }, {}).title).toBe('Waiting for a maintainer');
         expect(renderBareCheckOutput({ status: 'completed', conclusion: 'action_required' }, {}).summary).not.toContain('@kody');
@@ -1516,6 +1581,120 @@ describe('what a partly tested check concludes on the PR (owner decisions of 202
         expect(renderCheckOutput(nothing, links).conclusion).toBe('neutral');
     });
 
+    describe('a Run whose only untested changes no request reaches (owner decision of 2026-12-17)', () => {
+        const declined = (file: string) => ({ entryPoint: `unmapped:${file}`, reason: 'no_probe' as const, noProbeCause: 'planner_declined' as const });
+        const files = ['db/migrations/002_roles.sql', 'db/seeds/002_roles.sql', 'scripts/grants.sql', 'db/migrate/003_roles.sql', 'apps/api/scripts/backfill.sql'];
+        // Every file unreachable, and the org on the blocking fallback.
+        // The worker's decision rides on the report (unreachableOnly); the product reads the report again before it agrees.
+        const flagged = { ...base, unreachableOnly: true as const };
+        const unreachable = RuntimeRunReportSchema.parse({ ...flagged, uncovered: files.map(declined), partlyTestedCheck: 'action_required' });
+
+        it('is neutral whatever the org chose, says to review the changes as code and keeps the list', () => {
+            const out = renderCheckOutput(unreachable, links);
+            expect(out.conclusion).toBe('neutral');
+            expect(out.title).toBe('No request reaches these changes · review them as code');
+            expect(out.summary).toContain('No request reaches the 5 changes left untested, so Kody could not compare them with main at runtime: review them as code.');
+            expect(out.summary).not.toContain('This check waits for you');
+            const body = renderReportComment(unreachable, links);
+            expect(body.split('\n')[0]).toBe('### 🟡 Kody Proof · No request reaches these changes · review them as code');
+            expect(body).not.toContain('This check waits for you');
+            expect(body).not.toContain('**Why partly tested**');
+            expect(body).toContain('**Review as code**');
+            expect(body).toContain('<summary>Not tested (5)</summary>');
+            expect(body).toContain('- `scripts/grants.sql`: Kody judged that no request can reach it');
+        });
+
+        it('one change no request reaches, with no dependency change, is neutral with the bare title', () => {
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...flagged, uncovered: [declined('scripts/seed.sql')] }), links);
+            expect(out).toMatchObject({ conclusion: 'neutral', title: 'No request reaches these changes · review them as code' });
+            expect(out.summary).toContain('No request reaches the 1 change left untested');
+        });
+
+        it.each([
+            ['a blocker', { uncovered: [...files.map(declined), { entryPoint: 'POST /orders', reason: 'blocker', blocker: { kind: 'missing_env', name: 'API_KEY' } }] }],
+            ['an entry point the planner explored without a probe', { uncovered: [...files.map(declined), { entryPoint: 'unmapped:src/page.tsx', reason: 'no_probe', noProbeCause: 'explored_no_probe' }] }],
+            ['an undecided probe', { uncovered: [...files.map(declined), { entryPoint: 'GET /me', reason: 'inconclusive' }] }],
+            ['a blocked outbound request', { blockedOutbound: [{ host: 'api.example.com' }] }],
+            ['a PR boot the egress proxy stopped', { prEgressDenied: { hosts: ['api.example.com'] } }],
+            ['an untested dependency change (a Dockerfile, a lockfile, a CI workflow)', { dependencyChangeUntested: true }],
+            [
+                'a probe that breaks what the PR says (an intent mismatch)',
+                {
+                    intent: {
+                        state: 'checked',
+                        assertions: 1,
+                        held: 0,
+                        mismatches: [{ probeId: 'intent-1', request: 'POST /orders/quote', quote: 'charge must equal total', source: 'description', assertion: '$.charge == $.total', expected: '320', received: '400' }],
+                        described: [],
+                    },
+                },
+            ],
+        ])('with %s left too, it still waits for a person, even with the worker\'s flag', (_label, patch) => {
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...flagged, uncovered: files.map(declined), ...patch }), links);
+            expect(out.conclusion).toBe('action_required');
+            // No entry point was compared in these Runs: the partly tested title reads "Nothing tested" (comparedNothing).
+            expect(out.title).toMatch(/^Nothing tested/);
+            expect(out.summary).toContain('This check waits for you');
+        });
+
+        it('without the worker\'s decision (an older Runtime, or a cause the report does not carry such as a truncated diff) it still waits for a person', () => {
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...base, uncovered: files.map(declined), dependencyChangeUntested: true }), links);
+            expect(out.conclusion).toBe('action_required');
+            expect(out.title).toBe('Nothing tested · dependency change not behavior-tested');
+            expect(renderReportComment(RuntimeRunReportSchema.parse({ ...base, uncovered: files.map(declined) }), links)).toContain('**Why partly tested**');
+        });
+
+        it('a declined route keeps waiting for a person: the planner alone never relaxes a check', () => {
+            const route = { entryPoint: 'POST /orders', reason: 'no_probe' as const, noProbeCause: 'planner_declined' as const };
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...flagged, uncovered: [...files.map(declined), route], dependencyChangeUntested: true }), links);
+            expect(out.conclusion).toBe('action_required');
+            expect(out.summary).toContain('This check waits for you');
+        });
+
+        it.each(['nginx/default.conf', 'tsconfig.json', 'config/routes.yaml', 'locales/en.json', 'scripts/inventory.json', 'docs/runbook.md'])(
+            'a declined %s keeps waiting for a person, even with the worker\'s flag: only what never ships qualifies',
+            (file) => {
+                const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...flagged, uncovered: [declined(file), declined('scripts/grants.sql')] }), links);
+                expect(out.conclusion).toBe('action_required');
+            },
+        );
+
+        it('app code the planner declined keeps waiting for a person, even with the worker\'s flag', () => {
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...flagged, uncovered: [declined('apps/api/src/persistence/grants.ts'), declined('scripts/grants.sql')] }), links);
+            expect(out.conclusion).toBe('action_required');
+        });
+
+        it('a version bump in a manifest keeps waiting for a person', () => {
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...flagged, uncovered: [declined('package.json'), declined('scripts/grants.sql')] }), links);
+            expect(out.conclusion).toBe('action_required');
+        });
+
+        it('a halted Run keeps what it left to decide', () => {
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...flagged, state: 'halted', securityEvent: true, uncovered: files.map(declined) }), links);
+            expect(out.conclusion).toBe('action_required');
+        });
+
+        it('with a regression it fails as before', () => {
+            const out = renderCheckOutput(
+                RuntimeRunReportSchema.parse({
+                    ...flagged,
+                    state: 'regression',
+                    verdictState: 'regression',
+                    paths: [{ entryPoint: 'POST /orders', probeId: 'p1', verdict: 'finding', findingKind: 'behavior_change', intent: 'unintended', base: { status: 200 }, pr: { status: 500 } }],
+                    uncovered: files.map(declined),
+                }),
+                links,
+            );
+            expect(out.conclusion).toBe('failure');
+        });
+
+        it('a dependency change with nothing uncovered keeps its own outcome', () => {
+            const out = renderCheckOutput(RuntimeRunReportSchema.parse({ ...base, uncovered: [], dependencyChangeUntested: true }), links);
+            expect(out.conclusion).toBe('action_required');
+            expect(out.title).toBe('Nothing tested · dependency change not behavior-tested');
+        });
+    });
+
     it('a PR boot the egress proxy stopped asks to allow the host, whatever the org chose, and never reads as a regression', () => {
         const denied = RuntimeRunReportSchema.parse({
             ...base,
@@ -1525,7 +1704,8 @@ describe('what a partly tested check concludes on the PR (owner decisions of 202
         });
         const out = renderCheckOutput(denied, links);
         expect(out.conclusion).toBe('action_required');
-        expect(out.title).toBe("Partly tested · the PR's machine was denied api.vendor.test");
+        // The PR never booted, so no path was compared: the words the lists and the Run page use.
+        expect(out.title).toBe("Nothing tested · the PR's machine was denied api.vendor.test");
         expect(out.summary).toContain('`api.vendor.test`');
         expect(out.summary).toContain('not a regression');
     });
@@ -1681,6 +1861,55 @@ describe('what Kody understood and why it did not fully test', () => {
         );
     });
 
+    // Dev stack 2026-12-17: a Run whose machine the provider refused (402) read "Fails on main too: no cell gives the isolation it needs".
+    it("a Run whose machine could not be started never says main fails too, and the diagnosis says it is Kodus's side", () => {
+        const words = HOST_FAILURE_WORDS.provider_refused;
+        const noHost = report({
+            state: 'could_not_boot',
+            verdictState: 'could_not_boot',
+            paths: [],
+            uncovered: [],
+            bootFailure: { failsOnBase: true, kind: 'capacity' },
+            diagnosis: { verdict: 'Could not test: the machine did not start', cause: 'host_provider_refused', causeText: words.cause, fix: words.fix, phases: {}, notes: [] },
+        });
+        expect(RuntimeRunReportSchema.safeParse(noHost).success).toBe(true);
+        const body = renderReportComment(noHost, links);
+        expect(body).not.toContain('Fails on main too');
+        expect(body).not.toContain('isolation');
+        expect(body).toContain('Kody could not start a machine for this Run');
+        expect(body).toContain("Kodus's side");
+        expect(body).toContain('Nothing to change on your side');
+    });
+
+    it('a Run whose environment setup failed sends the reader to the setup, never "fails on main too"', () => {
+        const words = HOST_FAILURE_WORDS.template_failed;
+        const setupFailed = report({
+            state: 'could_not_boot',
+            verdictState: 'could_not_boot',
+            paths: [],
+            uncovered: [],
+            bootFailure: { failsOnBase: true, kind: 'capacity' },
+            diagnosis: { verdict: 'Could not test: the environment setup failed', cause: 'setup_failed', causeText: words.cause, fix: words.fix, phases: {}, notes: [] },
+        });
+        const body = renderReportComment(setupFailed, links);
+        expect(body).not.toContain('Fails on main too');
+        expect(body).toContain("The environment's setup failed, so this Run had nothing to start from");
+    });
+
+    // Dev stack 2026-12-17: a Run whose base came up with no prepared image read "Kody booted main and this PR in 7m".
+    it('a Run that could not boot never says Kody booted main and this PR', () => {
+        const notPrepared = report({
+            state: 'could_not_boot',
+            verdictState: 'could_not_boot',
+            paths: [],
+            uncovered: [],
+            bootMs: 7 * 60_000,
+            bootFailure: { failsOnBase: false, kind: 'platform', needsSetup: true },
+        });
+        expect(RuntimeRunReportSchema.safeParse(notPrepared).success).toBe(true);
+        expect(renderReportComment(notPrepared, links)).not.toContain('Kody booted');
+    });
+
     it('a fully tested Run carries no diagnosis line', () => {
         const tested = report({
             state: 'no_regressions',
@@ -1700,5 +1929,71 @@ describe('what Kody understood and why it did not fully test', () => {
             uncovered: [{ entryPoint: 'unmapped:apps/web/login.tsx', reason: 'no_probe', noProbeCause: 'explored_no_probe' }],
         });
         expect(partlyTestedReasons(partly, links)).toEqual(['`apps/web/login.tsx`: Kody explored the app but found no request that reaches it, so its behavior on this pull request is unknown. Nothing to do if it changes no behavior (a comment, a log line, a rename); otherwise check it by hand.']);
+    });
+});
+
+// Every "Not tested" entry says, in one line, why it has no verdict and what would make it testable:
+// never an empty reason or a raw cause code.
+type Uncovered = RuntimeRunReport['uncovered'][number];
+
+const CASES: Uncovered[] = [
+    ...NO_PROBE_CAUSES.map((noProbeCause) => ({ entryPoint: `GET /np/${noProbeCause}`, reason: 'no_probe', noProbeCause }) as Uncovered),
+    { entryPoint: 'GET /no-cause', reason: 'no_probe' },
+    { entryPoint: 'unmapped:apps/web/x.tsx', reason: 'no_probe', noProbeCause: 'service_not_booted', notBootedService: 'web' },
+    { entryPoint: 'unmapped:src/helper.ts', reason: 'no_probe' },
+    { entryPoint: 'unmapped:diff-truncated', reason: 'no_probe' },
+    { entryPoint: 'GET /pre', reason: 'pre_existing' },
+    { entryPoint: 'GET /inc', reason: 'inconclusive' },
+    { entryPoint: 'GET /auth', reason: 'inconclusive', inconclusiveCause: 'not_authenticated' },
+    { entryPoint: 'GET /served', reason: 'inconclusive', inconclusiveCause: 'route_not_served' },
+    { entryPoint: 'GET /sent', reason: 'inconclusive', inconclusiveCause: 'probe_not_sent', probeNotSent: 'the role admin has no credential' },
+    { entryPoint: 'GET /unverified', reason: 'unverified' },
+    { entryPoint: 'GET /late', reason: 'not_reached' },
+] as Uncovered[];
+
+const RAW = /\b(no_probe|plan_failed|planner_declined|explored_no_probe|no_probe_submitted|validation_only|target_not_exposed|pre_existing|not_reached|diff-truncated)\b/;
+
+describe('the Not tested lines of a partly tested comment', () => {
+    const body = renderReportComment(report({ uncovered: CASES }), links);
+    const lines = body.split('\n').filter((l) => /^- `/.test(l) && CASES.some((c) => l.startsWith(`- \`${c.entryPoint.replace(/^unmapped:/, '')}\`: `)));
+
+    it('lists every entry once', () => {
+        expect(lines).toHaveLength(CASES.length);
+    });
+
+    it.each(CASES.map((c) => [c.entryPoint, c]))('%s says why and what would make it testable', (_id, _c) => {
+        const line = lines[CASES.indexOf(_c as Uncovered)];
+        const [, reason = ''] = line.split(/`: /);
+        expect(reason.trim()).not.toBe('');
+        expect(reason).not.toMatch(RAW);
+        // A why, then what to do as its own sentence.
+        expect(reason).toMatch(/\S\. [A-Z]/);
+    });
+});
+
+describe('the check title of a partly tested Run that compared none of the PR\'s entry points', () => {
+    const partly = (paths: ReportPath[], patch: Partial<RuntimeRunReport> = {}) => report({ state: 'partly_tested', verdictState: 'partly_tested', paths, ...patch });
+    const inconclusive: ReportPath = { entryPoint: 'POST /orders', probeId: 'empty-cart', verdict: 'inconclusive' };
+    const outside: ReportPath = { entryPoint: 'unmapped', probeId: 'other', exercised: 'GET /other', verdict: 'not_reproduced', base: { status: 200 }, pr: { status: 200 } };
+    const compared: ReportPath = { entryPoint: 'GET /orders', probeId: 'list-orders', verdict: 'not_reproduced', base: { status: 200 }, pr: { status: 200 } };
+
+    it('says Nothing tested, the words of the PR list and the Run page, with the conclusion it had', () => {
+        for (const paths of [[inconclusive], [outside], [inconclusive, outside], []]) {
+            const check = checkOf(partly(paths));
+            expect(check.title).toBe('Nothing tested');
+            expect(check.conclusion).toBe(checkOf(partly([inconclusive, compared])).conclusion);
+            expect(renderCheckOutput(partly(paths), links).title).toBe('Nothing tested');
+        }
+        expect(checkOf(partly([inconclusive, compared])).title).toBe('Partly tested');
+    });
+
+    it('keeps what holds the check after the words', () => {
+        const blocked = partly([inconclusive], { blockedOutbound: [{ host: 'telemetry.example.test' }] });
+        expect(checkOf(blocked).title).toBe('Nothing tested · 1 blocked outbound request');
+    });
+
+    it('a regression not proven that compared nothing still says not proven', () => {
+        const unproven = report({ paths: [{ ...outside, verdict: 'finding', intent: 'unintended', base: { status: 200 }, pr: { status: 500 }, proof: {} }] });
+        expect(checkOf(unproven).title).toBe('Nothing tested - regression not proven');
     });
 });

@@ -1,4 +1,5 @@
 import { Injectable, Inject, BadRequestException } from '@nestjs/common';
+import { type OwnApprovalState } from '@libs/platform/domain/platformIntegrations/types/codeManagement/own-approval-state';
 import { ModuleRef } from '@nestjs/core';
 import { IntegrationServiceDecorator } from '@libs/common/utils/decorators/integration-service.decorator';
 import { dataCenterConfigsForWebhook } from '@libs/common/utils/webhooks/webhook-source-host';
@@ -194,16 +195,22 @@ export class BitbucketService implements Omit<
         }
     }
 
-    async countReactions(params: { comments: any[]; pr: any }): Promise<any[]> {
+    async countReactions(params: {
+        comments: any[];
+        pr: any;
+        summaryIds?: (number | string)[];
+    }): Promise<any[]> {
         try {
             const { comments, pr } = params;
+            const summaryIds = new Set(params.summaryIds);
             const thumbsUpText = '👍';
             const thumbsDownText = '👎';
 
             const commentsWithNumberOfReactions = comments
                 .filter(
                     (comment: any) =>
-                        comment.replies && comment.replies.length > 0,
+                        Array.isArray(comment.replies) &&
+                        (comment.replies.length > 0 || summaryIds.has(comment.id)),
                 )
                 .map((comment: any) => {
                     comment.totalReactions = 0;
@@ -252,7 +259,10 @@ export class BitbucketService implements Omit<
 
             const reactionsInComments: ReactionsInComments[] =
                 commentsWithNumberOfReactions
-                    .filter((comment) => comment.totalReactions > 0)
+                    .filter(
+                        (comment) =>
+                            comment.totalReactions > 0 || summaryIds.has(comment.id),
+                    )
                     .map((comment: any) => ({
                         reactions: {
                             thumbsUp: comment.thumbsUp,
@@ -833,6 +843,17 @@ export class BitbucketService implements Omit<
             params.organizationAndTeamData,
         );
         return impl.getReviewStatusByPullRequest(params);
+    }
+
+    async getOwnApprovalState(params: any): Promise<OwnApprovalState | null> {
+        // A connection that cannot be read is not guessed to be Cloud: the
+        // state stays unknown.
+        const impl = await this.getRuntimeImplementation(
+            params.organizationAndTeamData,
+        ).catch(() => undefined);
+        // Data Center's Auto Unapprove leaves no trace that tells it from a
+        // person withdrawing the approval: it has no reader.
+        return (await impl?.getOwnApprovalState?.(params)) ?? null;
     }
 
     async checkIfPullRequestShouldBeApproved(params: any) {

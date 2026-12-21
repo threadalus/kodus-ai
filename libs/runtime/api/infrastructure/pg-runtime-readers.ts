@@ -8,8 +8,11 @@ import { templateSetupKey } from '@libs/runtime/placement/candidate-pools';
 import { checkReadOptions, PgRunProjectionStore, RUN_COLUMNS, RUNTIME_RUNS_TABLE } from '@libs/runtime/run/adapters/pg-run-projection.store';
 import type { SqlQuery } from '@libs/runtime/run/adapters/pg-sql';
 
+import { pickEach } from './pg-pull-request-runs.reader';
+
 import type {
     EnvironmentSetupStatus,
+    RunReportEachFields,
     RunSummaryReader,
     RuntimeBuildStateEvictionReader,
     RuntimeTemplateReader,
@@ -78,8 +81,10 @@ export class ReadOnlyRunProjectionStore implements RunSummaryReader {
     /**
      * list() with only `reportFields` of each report: Postgres still reads
      * the report, but only those keys reach the API to be parsed (WP10).
+     * `eachFields` adds, of each object of those report arrays, only the keys
+     * named (the list's tested count reads entryPoint and verdict).
      */
-    async listSummaries(filter: RunListFilter, reportFields: readonly string[]): Promise<RuntimeRunProjection[]> {
+    async listSummaries(filter: RunListFilter, reportFields: readonly string[], eachFields: RunReportEachFields = {}): Promise<RuntimeRunProjection[]> {
         const where = ['organization_id = $1'];
         const values: unknown[] = [filter.organizationId];
         const param = (value: unknown) => {
@@ -95,8 +100,14 @@ export class ReadOnlyRunProjectionStore implements RunSummaryReader {
         const fields = param([...reportFields]);
         const limit = param(Math.min(filter.limit ?? 50, MAX_RUN_LIST_LIMIT));
         const columns = RUN_COLUMNS.specs.map(([, c]) => c).join(', ');
+        const picked = Object.entries(eachFields).filter(([, keys]) => keys?.length);
+        const named = `(SELECT jsonb_object_agg(k, report->k) FROM unnest(${fields}::text[]) AS k WHERE report ? k)`;
+        const report = picked.length
+            ? // NULL when neither the named fields nor the arrays are there, as without eachFields.
+              `NULLIF(COALESCE(${named}, '{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object(${picked.map(([array, keys]) => `'${eachName(array)}', ${pickEach(`report->'${eachName(array)}'`, keys!.map(eachName))}`).join(', ')})), '{}'::jsonb)`
+            : named;
         const res = await this.db.query(
-            `SELECT ${columns}, (SELECT jsonb_object_agg(k, report->k) FROM unnest(${fields}::text[]) AS k WHERE report ? k) AS report
+            `SELECT ${columns}, ${report} AS report
              FROM ${RUNTIME_RUNS_TABLE} WHERE ${where.join(' AND ')}
              ORDER BY requested_at DESC NULLS LAST LIMIT ${limit}`,
             values,
@@ -104,6 +115,12 @@ export class ReadOnlyRunProjectionStore implements RunSummaryReader {
         return res.rows.map((r) => RUN_COLUMNS.read(r));
     }
 }
+
+/** A report key written into the SQL text (pickEach): code chooses it, and anything but a plain name is refused. */
+const eachName = (name: string): string => {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) throw new Error('report key must be a plain name');
+    return name;
+};
 
 /** runtime.runtime_environment_setups, written by the runtime-worker's setup workflow; read by org and environment. */
 export class PgEnvironmentSetupReader implements RuntimeEnvironmentSetupReader {
@@ -190,6 +207,23 @@ export class PgTemplateReader implements RuntimeTemplateReader {
         const reason = r.failure.split(':').slice(2).join(':');
         return { failures: Number(r.consecutive_failures), reason, stoppedAt: new Date(r.updated_at).toISOString() };
     }
+
+    /**
+     * The environment's newest failed template build while it has no ready template on any pool: every Run boots from the cell
+     * base until one is built. A stopped row is stoppedFor's; the fleet's `@template` mark is left out of the reason.
+     */
+    async failedFor(organizationId: string, environmentId: string): Promise<{ reason: string; failedAt: string } | null> {
+        const res = await this.db.query(
+            `SELECT failure, updated_at FROM runtime.runtime_env_templates t
+              WHERE t.org_id = $1 AND t.environment_id = $2 AND t.state = 'failed' AND COALESCE(t.failure, '') NOT LIKE 'retries_stopped:%'
+                AND NOT EXISTS (SELECT 1 FROM runtime.runtime_env_templates r WHERE r.org_id = t.org_id AND r.environment_id = t.environment_id AND r.state = 'ready')
+              ORDER BY t.updated_at DESC LIMIT 1`,
+            [organizationId, environmentId],
+        );
+        const r = res.rows[0] as { failure: string | null; updated_at: string | Date } | undefined;
+        if (!r) return null;
+        return { reason: (r.failure ?? '').replace(/@template$/, ''), failedAt: new Date(r.updated_at).toISOString() };
+    }
 }
 
 /** runtime.runtime_lessons: the org's active lessons, the most recent first. */
@@ -241,6 +275,7 @@ export class ProjectionEnvironmentReader implements RuntimeEnvironmentReader {
             ...(ready?.key && (ready.sha || ready.recipe) ? { servingRecipe: { sha: ready.sha, recipe: ready.recipe } } : {}),
             ...(imageId ? { imageId } : {}),
             ...(expose?.length ? { expose } : {}),
+            ...(ready?.services?.length ? { services: ready.services } : {}),
         };
     }
 }

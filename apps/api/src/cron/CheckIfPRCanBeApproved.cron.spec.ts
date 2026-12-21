@@ -695,6 +695,147 @@ describe('CheckIfPRCanBeApprovedCronProvider (deterministic logic)', () => {
             expect(result).toBe(true);
         });
 
+        it('counts a finding the implementation check marked implemented as closed, even with its thread open', async () => {
+            const deps = buildDeps();
+            deps.codeManagementService.getPullRequestReviewThreads.mockResolvedValue(
+                [
+                    { fullDatabaseId: 100, isResolved: false },
+                    { fullDatabaseId: 101, isResolved: true },
+                ],
+            );
+            deps.automationExecutionService.find.mockResolvedValue([]);
+
+            const result = await call(deps, {
+                organizationAndTeamData: ORG_DATA,
+                pr: basePr({
+                    suggestions: [
+                        {
+                            comment: { id: 100 },
+                            implementationStatus: 'implemented',
+                        },
+                        { comment: { id: 101 } },
+                    ],
+                }),
+                teamAutomationId: 'ta-1',
+            });
+
+            expect(result).toBe(true);
+            expect(
+                deps.codeManagementService.checkIfPullRequestShouldBeApproved,
+            ).toHaveBeenCalledTimes(1);
+        });
+
+        it('approves when every delivered finding was implemented, threads still open', async () => {
+            const deps = buildDeps();
+            deps.codeManagementService.getPullRequestReviewComments.mockResolvedValue(
+                [{ id: 'c1', isResolved: false }],
+            );
+            deps.automationExecutionService.find.mockResolvedValue([]);
+
+            const result = await call(deps, {
+                organizationAndTeamData: ORG_DATA,
+                pr: basePr({
+                    provider: PlatformType.GITLAB,
+                    suggestions: [
+                        {
+                            comment: { id: 'c1' },
+                            implementationStatus: 'implemented',
+                        },
+                    ],
+                }),
+                teamAutomationId: 'ta-1',
+            });
+
+            expect(result).toBe(true);
+            expect(
+                deps.codeManagementService.checkIfPullRequestShouldBeApproved,
+            ).toHaveBeenCalledTimes(1);
+        });
+
+        it('holds while an open finding is missing from the host, even with an implemented one beside it', async () => {
+            const deps = buildDeps();
+            deps.codeManagementService.getPullRequestReviewThreads.mockResolvedValue(
+                [
+                    { fullDatabaseId: 100, isResolved: false },
+                    { fullDatabaseId: 101, isResolved: true },
+                ],
+            );
+            deps.automationExecutionService.find.mockResolvedValue([]);
+
+            const result = await call(deps, {
+                organizationAndTeamData: ORG_DATA,
+                pr: basePr({
+                    suggestions: [
+                        {
+                            comment: { id: 100 },
+                            implementationStatus: 'implemented',
+                        },
+                        { comment: { id: 101 } },
+                        { comment: { id: 102 } },
+                    ],
+                }),
+                teamAutomationId: 'ta-1',
+            });
+
+            expect(result).toBe(false);
+            expect(
+                deps.codeManagementService.checkIfPullRequestShouldBeApproved,
+            ).not.toHaveBeenCalled();
+        });
+
+        it('approves when every delivered finding was implemented and the host lists no comments', async () => {
+            const deps = buildDeps();
+            deps.codeManagementService.getPullRequestReviewComments.mockResolvedValue(
+                [],
+            );
+            deps.automationExecutionService.find.mockResolvedValue([]);
+
+            const result = await call(deps, {
+                organizationAndTeamData: ORG_DATA,
+                pr: basePr({
+                    provider: PlatformType.GITLAB,
+                    suggestions: [
+                        {
+                            comment: { id: 'c1' },
+                            implementationStatus: 'implemented',
+                        },
+                    ],
+                }),
+                teamAutomationId: 'ta-1',
+            });
+
+            expect(result).toBe(true);
+            expect(
+                deps.codeManagementService.checkIfPullRequestShouldBeApproved,
+            ).toHaveBeenCalledTimes(1);
+        });
+
+        it('keeps a partially implemented finding with an open thread from approving', async () => {
+            const deps = buildDeps();
+            deps.codeManagementService.getPullRequestReviewThreads.mockResolvedValue(
+                [{ fullDatabaseId: 100, isResolved: false }],
+            );
+            deps.automationExecutionService.find.mockResolvedValue([]);
+
+            const result = await call(deps, {
+                organizationAndTeamData: ORG_DATA,
+                pr: basePr({
+                    suggestions: [
+                        {
+                            comment: { id: 100 },
+                            implementationStatus: 'partially_implemented',
+                        },
+                    ],
+                }),
+                teamAutomationId: 'ta-1',
+            });
+
+            expect(result).toBeUndefined();
+            expect(
+                deps.codeManagementService.checkIfPullRequestShouldBeApproved,
+            ).not.toHaveBeenCalled();
+        });
+
         it('returns false when no review comment matches any delivered suggestion', async () => {
             const deps = buildDeps();
             deps.codeManagementService.getPullRequestReviewThreads.mockResolvedValue(
@@ -809,6 +950,61 @@ describe('CheckIfPRCanBeApprovedCronProvider (deterministic logic)', () => {
                 expect(
                     deps.codeManagementService.approvePullRequest,
                 ).not.toHaveBeenCalled();
+            },
+        );
+
+        it.each([
+            [
+                'no analyzed commit',
+                undefined,
+                'sha-1',
+                'Run a complete PR review before automatic approval.',
+            ],
+            [
+                'no analyzed commit and a real push',
+                undefined,
+                'sha-2',
+                'The PR changed after it was reviewed.',
+            ],
+            [
+                'another analyzed commit',
+                'sha-0',
+                'sha-1',
+                'The PR changed after it was reviewed.',
+            ],
+        ])(
+            'holds with the right reason: %s',
+            async (_label, analyzed, liveHead, reason) => {
+                const deps = buildDeps();
+                const latest = execution(AutomationStatus.SUCCESS, false);
+                (latest.dataExecution as any).lastAnalyzedCommit = analyzed;
+                deps.automationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+                    latest,
+                );
+                deps.codeManagementService.getPullRequest.mockResolvedValue({
+                    ...finalPr,
+                    head: { sha: liveHead },
+                });
+                const provider = buildProvider(deps, true, {
+                    evaluate: jest
+                        .fn()
+                        .mockResolvedValue({ decision, eligibility: {} }),
+                });
+
+                const approved = await (provider as any).approveByNamedPolicy({
+                    organizationAndTeamData: ORG_DATA,
+                    pr: { ...basePr(), suggestions: [] },
+                    codeReviewConfig: { pullRequestApprovalActive: true },
+                    teamAutomationId: 'ta-1',
+                });
+
+                expect(approved).toBe(false);
+                const written =
+                    deps.automationExecutionService.update.mock.calls.at(-1)[1];
+                expect(written.dataExecution.approvalRecheck).toMatchObject({
+                    kind: 'hold',
+                    reason,
+                });
             },
         );
 
@@ -1585,6 +1781,222 @@ describe('CheckIfPRCanBeApprovedCronProvider (deterministic logic)', () => {
             });
             expect(written.dataExecution.approvalDecision).toEqual(decision);
         });
+    });
+});
+
+describe('a newest run that did not complete (#2950)', () => {
+    const run = async (status: AutomationStatus, dataExecution: any) => {
+        const deps = buildDeps();
+        deps.automationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+            { uuid: 'exec-skipped', status, dataExecution },
+        );
+        deps.codeManagementService.getReviewStatusByPullRequest.mockResolvedValue(
+            'PENDING',
+        );
+        const provider = buildProvider(deps, true, { evaluate: jest.fn() });
+        const approved = await (provider as any).approveByNamedPolicy({
+            organizationAndTeamData: ORG_DATA,
+            pr: { ...basePr(), suggestions: [] },
+            codeReviewConfig: { pullRequestApprovalActive: true },
+            teamAutomationId: 'ta-1',
+        });
+        return { approved, deps };
+    };
+
+    it('records the hold the comment carries, even on a run that stored no data', async () => {
+        const { approved, deps } = await run(AutomationStatus.SKIPPED, null);
+        expect(approved).toBe(false);
+        const [filter, written] =
+            deps.automationExecutionService.update.mock.calls.at(-1);
+        expect(filter).toEqual({ uuid: 'exec-skipped' });
+        expect(written.dataExecution.approvalRecheck).toEqual({
+            kind: 'hold',
+            reason: 'The latest review did not complete.',
+            decidedAt: expect.any(String),
+        });
+    });
+
+    it('never writes onto a run that is still in progress', async () => {
+        const { approved, deps } = await run(AutomationStatus.IN_PROGRESS, {});
+        expect(approved).toBe(false);
+        expect(deps.automationExecutionService.update).not.toHaveBeenCalled();
+    });
+});
+
+/**
+ * Every note the check posts has to leave the stored decision saying the same,
+ * or the PR page and the list keep an older decision than the comment.
+ */
+describe('postConditionalApprovalReason records the note it delivered', () => {
+    const request = {
+        organizationAndTeamData: { organizationId: 'org-1', teamId: 'team-1' },
+        repository: { id: 'repo-1', name: 'api' },
+        prNumber: 7,
+        teamAutomationId: 'ta-1',
+    };
+    const hold = {
+        kind: 'hold',
+        reason: 'The target branch changed after this PR was reviewed.',
+    } as any;
+
+    const setup = (latest: any) => {
+        const deps = buildDeps();
+        deps.codeManagementService.createIssueComment = jest
+            .fn()
+            .mockResolvedValue({ id: 1 });
+        deps.automationExecutionService.findLatestExecutionByFilters.mockResolvedValue(
+            latest,
+        );
+        const provider = buildProvider(deps);
+        const post = (req: any = request, decision = hold) =>
+            (provider as any).postConditionalApprovalReason(
+                req,
+                'GITHUB',
+                decision,
+            );
+        return { deps, post };
+    };
+
+    it('records a hold on the newest finished run, which the card reads', async () => {
+        const run = {
+            uuid: 'run-2',
+            status: 'skipped',
+            dataExecution: {
+                approvalDecision: { kind: 'approve', reason: 'All met.' },
+            },
+        };
+        const { deps, post } = setup(run);
+        await post();
+        expect(
+            deps.codeManagementService.createIssueComment,
+        ).toHaveBeenCalled();
+        expect(run.dataExecution).toEqual({
+            approvalDecision: { kind: 'approve', reason: 'All met.' },
+            approvalRecheck: expect.objectContaining({
+                kind: 'hold',
+                reason: hold.reason,
+                decidedAt: expect.any(String),
+            }),
+        });
+        expect(deps.automationExecutionService.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not write again for a note it already recorded', async () => {
+        const run = {
+            uuid: 'run-2',
+            status: 'success',
+            dataExecution: { approvalDecision: { kind: 'approve' } },
+        };
+        const { deps, post } = setup(run);
+        await post();
+        await post();
+        expect(deps.automationExecutionService.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not turn a hold into the card when the PR already has an approval', async () => {
+        const run = {
+            uuid: 'run-2',
+            status: 'success',
+            dataExecution: { approvalDecision: { kind: 'approve' } },
+        };
+        const { deps, post } = setup(run);
+        deps.codeManagementService.getReviewStatusByPullRequest.mockResolvedValue(
+            'APPROVED',
+        );
+        await post();
+        // The note is still posted; only the stored decision stays as it was.
+        expect(
+            deps.codeManagementService.createIssueComment,
+        ).toHaveBeenCalled();
+        expect(deps.automationExecutionService.update).not.toHaveBeenCalled();
+        expect(run.dataExecution).toEqual({
+            approvalDecision: { kind: 'approve' },
+        });
+    });
+
+    it.each([null, undefined])(
+        'does not record a hold when the provider cannot say whether the PR is approved (%s)',
+        async (unknown) => {
+            const run = {
+                uuid: 'run-2',
+                status: 'success',
+                dataExecution: { approvalDecision: { kind: 'approve' } },
+            };
+            const { deps, post } = setup(run);
+            deps.codeManagementService.getReviewStatusByPullRequest.mockResolvedValue(
+                unknown,
+            );
+            await post();
+            expect(
+                deps.automationExecutionService.update,
+            ).not.toHaveBeenCalled();
+        },
+    );
+
+    it.each(['NONE', 'DISMISSED'])(
+        'still records a hold when the PR status is %s',
+        async (state) => {
+            const run = {
+                uuid: 'run-2',
+                status: 'success',
+                dataExecution: { approvalDecision: { kind: 'approve' } },
+            };
+            const { deps, post } = setup(run);
+            deps.codeManagementService.getReviewStatusByPullRequest.mockResolvedValue(
+                state,
+            );
+            await post();
+            expect(
+                deps.automationExecutionService.update,
+            ).toHaveBeenCalledTimes(1);
+        },
+    );
+
+    it('does not record a hold for a run that never decided (approval is off)', async () => {
+        const run = { uuid: 'run-2', status: 'success', dataExecution: {} };
+        const { deps, post } = setup(run);
+        await post();
+        expect(deps.automationExecutionService.update).not.toHaveBeenCalled();
+    });
+
+    it('still records an approval note on an approved PR', async () => {
+        const run = {
+            uuid: 'run-2',
+            status: 'success',
+            dataExecution: { approvalDecision: { kind: 'hold', reason: 'x' } },
+        };
+        const { deps, post } = setup(run);
+        deps.codeManagementService.getReviewStatusByPullRequest.mockResolvedValue(
+            'APPROVED',
+        );
+        await post(request, { kind: 'approve', reason: 'All met.' } as any);
+        expect(deps.automationExecutionService.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a run that is still going alone', async () => {
+        const run = { uuid: 'run-3', status: 'in_progress', dataExecution: {} };
+        const { deps, post } = setup(run);
+        await post();
+        expect(deps.automationExecutionService.update).not.toHaveBeenCalled();
+    });
+
+    it('records nothing when the note was not delivered', async () => {
+        const run = { uuid: 'run-2', status: 'success', dataExecution: {} };
+        const { deps, post } = setup(run);
+        deps.codeManagementService.createIssueComment.mockResolvedValue(null);
+        await post();
+        expect(deps.automationExecutionService.update).not.toHaveBeenCalled();
+    });
+
+    it('records nothing without the automation to look the run up in', async () => {
+        const run = { uuid: 'run-2', status: 'success', dataExecution: {} };
+        const { deps, post } = setup(run);
+        const { teamAutomationId: _drop, ...bare } = request;
+        await post(bare);
+        expect(
+            deps.automationExecutionService.findLatestExecutionByFilters,
+        ).not.toHaveBeenCalled();
+        expect(deps.automationExecutionService.update).not.toHaveBeenCalled();
     });
 });
 
