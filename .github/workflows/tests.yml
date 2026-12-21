@@ -126,7 +126,8 @@ jobs:
               uses: hoverkraft-tech/compose-action@v2.6.0
               with:
                   compose-file: ./docker-compose.test.yml
-                  up-flags: "-d"
+                  # --wait blocks on the db_postgres and db_mongodb healthchecks.
+                  up-flags: "-d --wait --wait-timeout 180"
 
             - name: Setup Node.js
               uses: actions/setup-node@v6.4.0
@@ -201,7 +202,25 @@ jobs:
             # nothing about the contract under test.
             - name: Install ripgrep (the local sandbox shells out to it)
               if: always()
-              run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
+              # NEEDRESTART_MODE=l: needrestart only lists services, it never
+              # restarts docker or containerd under the running databases.
+              run: |
+                  sudo apt-get update -qq
+                  sudo NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ripgrep
+
+            # The databases came up minutes ago; a mongod that died since then
+            # fails here, not as ECONNREFUSED in every Mongo spec of the shard.
+            - name: Wait for MongoDB on localhost:27017
+              run: |
+                  for _ in $(seq 1 30); do
+                      status=$(docker inspect -f '{{.State.Health.Status}}' mongodb 2>/dev/null || true)
+                      if [[ "$status" == healthy ]] && (exec 3<>/dev/tcp/127.0.0.1/27017) 2>/dev/null; then
+                          exit 0
+                      fi
+                      sleep 2
+                  done
+                  echo "::error::db_mongodb is not reachable on localhost:27017 (health: ${status:-no container})"
+                  exit 1
 
             - name: Run tests
               # TEST_MONGODB_URI un-skips test/integration/platformData/* —
@@ -229,6 +248,12 @@ jobs:
                   TEST_PGBOUNCER_PORT=6432 \
                   TEST_MONGODB_URI="mongodb://$(enc "$MG_USER"):$(enc "$MG_PASS")@localhost:27017/kodus_test_integration?authSource=admin" \
                   pnpm run test --shard=${{ matrix.shard }}/8 --json --outputFile=/tmp/jest-results.json
+
+            - name: Print database containers on failure
+              if: failure()
+              run: |
+                  docker compose -f ./docker-compose.test.yml ps -a
+                  docker compose -f ./docker-compose.test.yml logs --no-color --tail 200 db_mongodb
 
             - name: Upload jest results
               if: always()
