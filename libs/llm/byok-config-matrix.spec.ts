@@ -953,7 +953,7 @@ describe('BYOK wire harness — ambient endpoint env', () => {
         );
     });
 
-    it('a stored baseURL still wins', async () => {
+    it('a stored baseURL still reaches the wire', async () => {
         const w = await captureByokWire({
             provider: 'anthropic_compatible',
             model: 'claude-sonnet-4-5',
