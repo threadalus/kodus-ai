@@ -34,7 +34,8 @@
  * change the request body. So the body is the assertion.
  *
  * The harness (`testing/byok-wire.ts`) runs the REAL stack — resolveModelConfig,
- * the real provider module, the real AI SDK — and only stubs `globalThis.fetch`.
+ * the real provider module, the real AI SDK — and only stubs `globalThis.fetch`
+ * (and clears the ambient endpoint env vars a shell may set).
  *
  * SIBLING TABLE: this file asks what a stored config puts on the wire for
  * reasoning, temperature and routing, over a plain (loop) turn.
@@ -51,6 +52,7 @@ jest.mock('@libs/common/utils/crypto', () => ({
 import PROD_SHAPES from './testing/__fixtures__/byok-prod-shapes.json';
 import { describeBaseUrlProblem } from './base-url-hygiene';
 import {
+    AMBIENT_ENDPOINT_ENV,
     captureByokWire,
     resolveProviderOptions,
 } from './testing/byok-wire';
@@ -916,6 +918,50 @@ describe('BYOK config matrix — config in, wire out', () => {
             }
         });
     }
+});
+
+describe('BYOK wire harness — ambient endpoint env', () => {
+    const previous = Object.fromEntries(
+        AMBIENT_ENDPOINT_ENV.map((name) => [name, process.env[name]]),
+    );
+    beforeEach(() => {
+        for (const name of AMBIENT_ENDPOINT_ENV)
+            process.env[name] = 'https://ambient.invalid/v1';
+    });
+    afterEach(() => {
+        for (const [name, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+    });
+
+    it('a shell base URL cannot redirect a slot that stores no baseURL', async () => {
+        const anthropic = await captureByokWire({
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            apiKey: 'k',
+        } as NormalizedModel);
+        const openai = await captureByokWire({
+            provider: 'openai',
+            model: 'gpt-5.4',
+            apiKey: 'k',
+        } as NormalizedModel);
+        expect(anthropic.url).toBe('https://api.anthropic.com/v1/messages');
+        expect(openai.url).toBe('https://api.openai.com/v1/responses');
+        expect(process.env.ANTHROPIC_BASE_URL).toBe(
+            'https://ambient.invalid/v1',
+        );
+    });
+
+    it('a stored baseURL still wins', async () => {
+        const w = await captureByokWire({
+            provider: 'anthropic_compatible',
+            model: 'claude-sonnet-4-5',
+            baseURL: 'https://proxy.test/anthropic',
+            apiKey: 'k',
+        } as NormalizedModel);
+        expect(w.url).toMatch(/^https:\/\/proxy\.test\/anthropic\//);
+    });
 });
 
 /**
