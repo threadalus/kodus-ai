@@ -1,0 +1,103 @@
+# Fork-only: keeps threadalus/kodus-ai in step with kodustech/kodus-ai.
+# A clean merge of upstream main goes up as a PR; a merge with conflicts
+# opens an issue instead. Both carry the `upstream-sync` label, and the
+# weekly sync agent merges the PR or resolves the conflicts.
+#
+# Needs the UPSTREAM_SYNC_TOKEN secret in the `upstream-sync` environment:
+# a fine-grained token for this repo with Contents, Pull requests, Issues
+# and Workflows set to read and write. GITHUB_TOKEN cannot push upstream's
+# workflow edits, and PRs it opens do not start CI. The environment only
+# deploys from main, so workflows on other branches, including the sync
+# PR's own, cannot read the token.
+name: upstream-sync
+
+on:
+    schedule:
+        - cron: '0 18 * * *' # 04:00 or 05:00 in Melbourne
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: upstream-sync
+    cancel-in-progress: false
+
+jobs:
+    sync:
+        if: github.repository == 'threadalus/kodus-ai'
+        runs-on: ubuntu-latest
+        environment: upstream-sync
+        timeout-minutes: 15
+        env:
+            GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+            UPSTREAM: kodustech/kodus-ai
+            LABEL: upstream-sync
+        steps:
+            - name: Require the sync token
+              run: |
+                  if [ -z "$GH_TOKEN" ]; then
+                      echo "::error::The UPSTREAM_SYNC_TOKEN secret is not set."
+                      exit 1
+                  fi
+
+            - name: Checkout
+              uses: actions/checkout@v4.1.7
+              with:
+                  ref: main
+                  fetch-depth: 0
+                  token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+
+            - name: Merge upstream main
+              run: |
+                  set -euo pipefail
+                  git config user.name 'github-actions[bot]'
+                  git config user.email '41898828+github-actions[bot]@users.noreply.github.com'
+                  git remote add upstream "https://github.com/$UPSTREAM.git"
+                  git fetch --no-tags upstream main
+
+                  if git merge-base --is-ancestor upstream/main HEAD; then
+                      echo "Fork main already contains upstream main."
+                      exit 0
+                  fi
+
+                  pending=$(gh pr list --repo "$GITHUB_REPOSITORY" --label "$LABEL" --state open --json number --jq 'length')
+                  pending=$((pending + $(gh issue list --repo "$GITHUB_REPOSITORY" --label "$LABEL" --state open --json number --jq 'length')))
+                  if [ "$pending" -gt 0 ]; then
+                      echo "An upstream sync PR or conflict issue is already open; leaving it to the sync agent."
+                      exit 0
+                  fi
+
+                  gh label create "$LABEL" --repo "$GITHUB_REPOSITORY" --color 0E8A16 \
+                      --description 'Merges kodustech/kodus-ai main into the fork' --force
+                  sha=$(git rev-parse --short=9 upstream/main)
+                  count=$(git rev-list --count HEAD..upstream/main)
+                  title="chore(upstream): sync Kodus main through $sha"
+                  branch="chore/sync-upstream-$sha"
+                  git switch -c "$branch"
+
+                  if git merge --no-ff --no-edit -m "$title" upstream/main; then
+                      # Only this job writes the branch; replace one left by a failed run or closed PR.
+                      git push --force origin "$branch"
+                      {
+                          echo "Merges $count upstream commits from $UPSTREAM through $sha. The merge had no conflicts."
+                          echo
+                          echo "Merge this with a merge commit, not a squash, so the next sync starts from here."
+                          echo
+                          echo "**ELI5:** Kodus changed their code; this copies those changes into the fork."
+                      } > "$RUNNER_TEMP/body.md"
+                      gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+                          --label "$LABEL" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+                  else
+                      {
+                          echo "Merging $count upstream commits from $UPSTREAM through $sha conflicts in:"
+                          echo
+                          # shellcheck disable=SC2016 # literal backticks for Markdown
+                          git diff --name-only --diff-filter=U | sed 's/.*/- `&`/'
+                          echo
+                          echo "The sync agent resolves these and opens the sync PR with \`Fixes\` for this issue."
+                      } > "$RUNNER_TEMP/body.md"
+                      git merge --abort
+                      gh issue create --repo "$GITHUB_REPOSITORY" --label "$LABEL" \
+                          --title "$title needs conflict resolution" --body-file "$RUNNER_TEMP/body.md"
+                  fi
