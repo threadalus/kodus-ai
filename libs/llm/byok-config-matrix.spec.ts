@@ -34,7 +34,8 @@
  * change the request body. So the body is the assertion.
  *
  * The harness (`testing/byok-wire.ts`) runs the REAL stack — resolveModelConfig,
- * the real provider module, the real AI SDK — and only stubs `globalThis.fetch`.
+ * the real provider module, the real AI SDK — and only stubs `globalThis.fetch`
+ * (and clears the ambient endpoint env vars a shell may set).
  *
  * SIBLING TABLE: this file asks what a stored config puts on the wire for
  * reasoning, temperature and routing, over a plain (loop) turn.
@@ -916,6 +917,74 @@ describe('BYOK config matrix — config in, wire out', () => {
             }
         });
     }
+});
+
+describe('BYOK wire harness — ambient endpoint env', () => {
+    // Spelled out, not read from AMBIENT_ENDPOINT_ENV, so dropping a var there fails here.
+    const AMBIENT = [
+        'ANTHROPIC_BASE_URL',
+        'OPENAI_BASE_URL',
+        'AWS_ENDPOINT_URL',
+        'API_FIREWORKS_BASE_URL',
+    ];
+    const PLATFORM_KEY = 'API_KODUS_PROVIDER_FIREWORKS_API_KEY';
+    const previous = Object.fromEntries(
+        [...AMBIENT, PLATFORM_KEY].map((name) => [name, process.env[name]]),
+    );
+    beforeEach(() => {
+        for (const name of AMBIENT)
+            process.env[name] = 'https://ambient.invalid/v1';
+        process.env[PLATFORM_KEY] ??= 'k';
+    });
+    afterEach(() => {
+        for (const [name, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+    });
+
+    it('a shell base URL cannot redirect a slot that stores no baseURL', async () => {
+        const anthropic = await captureByokWire({
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-6',
+            apiKey: 'k',
+        } as NormalizedModel);
+        const openai = await captureByokWire({
+            provider: 'openai',
+            model: 'gpt-5.4',
+            apiKey: 'k',
+        } as NormalizedModel);
+        const bedrock = await captureByokWire({
+            provider: 'amazon_bedrock',
+            awsRegion: 'us-east-1',
+            model: 'anthropic.claude-opus-4-8',
+            apiKey: 'k',
+        } as NormalizedModel);
+        const kodus = await captureByokWire({
+            provider: 'kodus',
+            model: 'fireworks/accounts/fireworks/models/deepseek-v4p1-flash',
+        } as NormalizedModel);
+        expect(anthropic.url).toBe('https://api.anthropic.com/v1/messages');
+        expect(openai.url).toBe('https://api.openai.com/v1/responses');
+        expect(bedrock.url).toMatch(
+            /^https:\/\/bedrock-runtime\.us-east-1\.amazonaws\.com\//,
+        );
+        expect(kodus.url).toMatch(
+            /^https:\/\/api\.fireworks\.ai\/inference\/v1\//,
+        );
+        for (const name of AMBIENT)
+            expect(process.env[name]).toBe('https://ambient.invalid/v1');
+    });
+
+    it('a stored baseURL still reaches the wire', async () => {
+        const w = await captureByokWire({
+            provider: 'anthropic_compatible',
+            model: 'claude-sonnet-4-5',
+            baseURL: 'https://proxy.test/anthropic',
+            apiKey: 'k',
+        } as NormalizedModel);
+        expect(w.url).toMatch(/^https:\/\/proxy\.test\/anthropic\//);
+    });
 });
 
 /**
