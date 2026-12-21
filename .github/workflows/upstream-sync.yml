@@ -3,10 +3,12 @@
 # opens an issue instead. Both carry the `upstream-sync` label, and the
 # weekly sync agent merges the PR or resolves the conflicts.
 #
-# Needs the UPSTREAM_SYNC_TOKEN secret: a fine-grained token for this repo
-# with Contents, Pull requests, Issues and Workflows set to read and write.
-# GITHUB_TOKEN cannot push upstream's workflow edits, and PRs it opens do
-# not start CI.
+# Needs the UPSTREAM_SYNC_TOKEN secret in the `upstream-sync` environment:
+# a fine-grained token for this repo with Contents, Pull requests, Issues
+# and Workflows set to read and write. GITHUB_TOKEN cannot push upstream's
+# workflow edits, and PRs it opens do not start CI. The environment only
+# deploys from main, so workflows on other branches, including the sync
+# PR's own, cannot read the token.
 name: upstream-sync
 
 on:
@@ -25,6 +27,7 @@ jobs:
     sync:
         if: github.repository == 'threadalus/kodus-ai'
         runs-on: ubuntu-latest
+        environment: upstream-sync
         timeout-minutes: 15
         env:
             GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
@@ -74,7 +77,8 @@ jobs:
                   git switch -c "$branch"
 
                   if git merge --no-ff --no-edit -m "$title" upstream/main; then
-                      git push origin "$branch"
+                      # Only this job writes the branch; replace one left by a failed run or closed PR.
+                      git push --force origin "$branch"
                       {
                           echo "Merges $count upstream commits from $UPSTREAM through $sha. The merge had no conflicts."
                           echo
@@ -88,6 +92,7 @@ jobs:
                       {
                           echo "Merging $count upstream commits from $UPSTREAM through $sha conflicts in:"
                           echo
+                          # shellcheck disable=SC2016 # literal backticks for Markdown
                           git diff --name-only --diff-filter=U | sed 's/.*/- `&`/'
                           echo
                           echo "The sync agent resolves these and opens the sync PR with \`Fixes\` for this issue."
