@@ -168,29 +168,35 @@ it("keeps newer routing and other connection names when saving a rename", async 
 });
 
 it.each([
-    { credentials: [] },
-    { credentials: [{ ...existing.credentials[0], displayName: "Renamed" }] },
-])(
-    "refuses to overwrite a deleted or changed connection (%j)",
-    async ({ credentials }) => {
-        jest.mocked(getBYOK).mockResolvedValueOnce({
+    { reason: "configuration missing", fresh: undefined },
+    { reason: "connection deleted", fresh: { ...existing, credentials: [] } },
+    {
+        reason: "connection renamed",
+        fresh: {
             ...existing,
-            credentials,
-        });
-        render(<ByokProviderPageClient existing={existing} credentialId="a" />);
-        fireEvent.change(screen.getByLabelText(/display name/i), {
-            target: { value: "New name" },
-        });
-        fireEvent.click(screen.getByRole("button", { name: /save/i }));
-
-        await waitFor(() =>
-            expect(toast).toHaveBeenCalledWith(
-                expect.objectContaining({ variant: "danger" }),
-            ),
-        );
-        expect(createOrUpdateOrganizationParameter).not.toHaveBeenCalled();
+            credentials: [
+                { ...existing.credentials[0], displayName: "Renamed" },
+            ],
+        },
     },
-);
+])("refuses a stale save when the $reason", async ({ fresh }) => {
+    jest.mocked(getBYOK).mockResolvedValueOnce(fresh);
+    render(<ByokProviderPageClient existing={existing} credentialId="a" />);
+    fireEvent.change(screen.getByLabelText(/display name/i), {
+        target: { value: "New name" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+
+    await waitFor(() =>
+        expect(toast).toHaveBeenCalledWith(
+            expect.objectContaining({
+                variant: "danger",
+                title: "This connection changed",
+            }),
+        ),
+    );
+    expect(createOrUpdateOrganizationParameter).not.toHaveBeenCalled();
+});
 
 it("still blocks a rename when the stored credential fails its test", async () => {
     jest.mocked(testBYOKModel).mockResolvedValueOnce({

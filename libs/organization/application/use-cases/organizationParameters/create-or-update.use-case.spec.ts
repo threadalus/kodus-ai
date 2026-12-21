@@ -170,6 +170,18 @@ describe('CreateOrUpdateOrganizationParametersUseCase — BYOK write path', () =
             expect(persisted.value.credentials[0].displayName).toBe('Original');
         });
 
+        it('does not carry an omitted name across a provider change', async () => {
+            const { useCase, persisted } = buildUseCase(existing);
+            const incoming = rename(undefined);
+            delete incoming.credentials[0].displayName;
+            incoming.credentials[0].provider = 'anthropic';
+            incoming.credentials[0].apiKey = 'new-provider-key';
+            await saveByok(useCase, incoming);
+            expect(persisted.value.credentials[0]).not.toHaveProperty(
+                'displayName',
+            );
+        });
+
         it('removes a cleared name', async () => {
             const { useCase, persisted } = buildUseCase(existing);
             await saveByok(useCase, rename('   '));
