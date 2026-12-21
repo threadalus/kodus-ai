@@ -132,6 +132,17 @@ function cannedBodyFor(url: string, text: string): unknown {
     };
 }
 
+/** Env vars the AI SDK (or a provider module) reads as an endpoint when the slot
+ *  stores none. A shell that sets one, such as a local proxy's
+ *  `ANTHROPIC_BASE_URL`, would otherwise redirect every default-endpoint case,
+ *  so they are cleared for the duration of each capture. */
+const AMBIENT_ENDPOINT_ENV = [
+    'ANTHROPIC_BASE_URL',
+    'OPENAI_BASE_URL',
+    'AWS_ENDPOINT_URL',
+    'API_FIREWORKS_BASE_URL',
+] as const;
+
 /**
  * Run one BYOK slot through `LLM.run` — the ONE door the product calls — and
  * return the HTTP request it produced. Never touches the network.
@@ -174,6 +185,10 @@ export async function captureByokWire(
 ): Promise<CapturedWire> {
     const captured: CapturedWire[] = [];
     const realFetch = globalThis.fetch;
+    const ambientEndpoints = Object.fromEntries(
+        AMBIENT_ENDPOINT_ENV.map((name) => [name, process.env[name]]),
+    );
+    for (const name of AMBIENT_ENDPOINT_ENV) delete process.env[name];
 
     globalThis.fetch = (async (input: any, init: any) => {
         const url =
@@ -237,6 +252,10 @@ export async function captureByokWire(
         if (!captured.length) throw err;
     } finally {
         globalThis.fetch = realFetch;
+        for (const [name, value] of Object.entries(ambientEndpoints)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
     }
 
     if (!captured.length) {
