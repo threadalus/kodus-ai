@@ -3,6 +3,8 @@
 import { Suspense, useState } from "react";
 import { Alert, AlertDescription } from "@components/ui/alert";
 import { Button } from "@components/ui/button";
+import { FormControl } from "@components/ui/form-control";
+import { Input } from "@components/ui/input";
 import { Skeleton } from "@components/ui/skeleton";
 import {
     testBYOK,
@@ -10,11 +12,11 @@ import {
     type TestBYOKResult,
 } from "@services/organizationParameters/fetch";
 import { CheckCircle2Icon, PlugIcon, SaveIcon } from "lucide-react";
-import { FormProvider, useForm } from "react-hook-form";
+import { Controller, FormProvider, useForm } from "react-hook-form";
 
 import { PROVIDER_LABELS } from "../_data/provider-labels";
 import type { BYOKConnectInput, BYOKCredential } from "../_types";
-import { maskKey } from "../_utils";
+import { credentialDisplayName, maskKey } from "../_utils";
 import { ByokBaseURLInput } from "./_modals/edit-key/_components/baseurl-input";
 import { ADVANCED_FIELDS } from "./_modals/edit-key/_components/credential-forms";
 import { ByokCredentialsInput } from "./_modals/edit-key/_components/credentials-input";
@@ -23,7 +25,7 @@ import {
     providerSettingDefaults,
     unownedStoredSettings,
 } from "./_modals/edit-key/credential-config";
-import { credentialSettingsFromConfig } from "./byok-write";
+import { credentialSettingsFromConfig, type BuildV2Edit } from "./byok-write";
 import { SuccessClaim } from "./success-claim";
 
 /**
@@ -53,10 +55,7 @@ export function RotatePanel({
 }: {
     credential: BYOKCredential;
     probeModelId?: string;
-    onSave: (
-        apiKey: string,
-        settings?: Record<string, unknown>,
-    ) => Promise<void>;
+    onSave: (edit: Extract<BuildV2Edit, { kind: "rotate" }>) => Promise<void>;
     onCancel: () => void;
 }) {
     const settings = (credential.settings ?? {}) as Record<string, unknown>;
@@ -72,9 +71,10 @@ export function RotatePanel({
 
     // Non-secret settings are seeded from the stored config (the backend strips the
     // aws* secrets before they ever reach the client, so those stay blank = keep).
-    const form = useForm<EditKeyForm>({
+    const form = useForm<EditKeyForm & { displayName: string }>({
         defaultValues: {
             provider: credential.provider,
+            displayName: credentialDisplayName(credential) ?? "",
             model: probeModelId ?? "",
             apiKey: "",
             baseURL: str(settings.baseURL),
@@ -88,7 +88,7 @@ export function RotatePanel({
             awsAccessKeyId: null,
             awsSecretAccessKey: null,
             awsSessionToken: null,
-        } as EditKeyForm,
+        },
     });
 
     const [isSaving, setIsSaving] = useState(false);
@@ -217,16 +217,18 @@ export function RotatePanel({
             }
             // Non-secrets ride the form; blank secrets are OMITTED here so the
             // server's encryptOrKeep keeps the stored ciphertext (never the mask).
-            const nextSettings = {
-                // Keys no credential form owns are carried through untouched —
-                // the server REPLACES this object, so anything not re-sent is
-                // deleted.
-                ...unownedStoredSettings(settings),
-                ...(credentialSettingsFromConfig(
-                    values as unknown as BYOKConnectInput,
-                ) ?? {}),
-            };
-            await onSave(values.apiKey?.trim() ?? "", nextSettings);
+            const formSettings = credentialSettingsFromConfig(
+                values as unknown as BYOKConnectInput,
+            );
+            await onSave({
+                kind: "rotate",
+                credentialId: credential.id,
+                apiKey: values.apiKey?.trim() ?? "",
+                displayName: values.displayName,
+                settings: credential.settings
+                    ? { ...unownedStoredSettings(settings), ...formSettings }
+                    : formSettings,
+            });
         } finally {
             setIsSaving(false);
         }
@@ -237,6 +239,28 @@ export function RotatePanel({
     return (
         <FormProvider {...form}>
             <div className="flex flex-col gap-4">
+                <Controller
+                    name="displayName"
+                    control={form.control}
+                    render={({ field }) => (
+                        <FormControl.Root>
+                            <FormControl.Label htmlFor={field.name}>
+                                Display name (optional)
+                            </FormControl.Label>
+                            <FormControl.Input>
+                                <Input
+                                    {...field}
+                                    id={field.name}
+                                    size="md"
+                                    maxLength={64}
+                                    autoComplete="off"
+                                    placeholder={providerLabel}
+                                />
+                            </FormControl.Input>
+                        </FormControl.Root>
+                    )}
+                />
+
                 <Alert variant="info">
                     <AlertDescription className="text-pretty">
                         {hasApiKeyStored ? (

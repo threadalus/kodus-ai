@@ -11,6 +11,7 @@ jest.mock("@services/organizationParameters/chatgpt-plan", () => ({
     useChatGptPlanStatus: (...a: unknown[]) => mockStatus(...a),
 }));
 jest.mock("../_hooks/use-kodus-credit-balance", () => ({
+    KODUS_CREDITS_PATH: "/settings/subscription#balance",
     useKodusCreditBalance: () => ({}),
 }));
 jest.mock("./credits-wallet", () => ({ CreditsWalletStrip: () => null }));
@@ -78,11 +79,43 @@ describe("ProviderGroupHeader — ChatGPT plan shows the connection, not a key",
     });
 });
 
-describe("ProviderGroupHeader — other providers are unchanged", () => {
+describe("ProviderGroupHeader — connection names", () => {
+    it.each([
+        ["openai", "Meta Muse", "OpenAI"],
+        ["openai_compatible", "OpenCode", "OpenAI-compatible"],
+        ["anthropic_compatible", "OpenCode", "Anthropic-compatible"],
+    ])(
+        "shows the connection name above the %s type",
+        (provider, displayName, label) => {
+            renderHeader(
+                credential({ provider, displayName, apiKey: "sk-••••abcd" }),
+            );
+            expect(screen.getByText(displayName)).toBeVisible();
+            expect(screen.getByText(label)).toBeVisible();
+            expect(screen.getByText(/••••/)).toBeVisible();
+        },
+    );
+
+    it.each([
+        ["kodus", "Kodus"],
+        ["chatgpt_plan", "ChatGPT plan"],
+    ])("keeps the built-in %s label", (provider, label) => {
+        mockStatus.mockReturnValue({ data: undefined, isLoading: false });
+        renderHeader(credential({ provider, displayName: "Other" }));
+        expect(screen.getByText(label)).toBeVisible();
+        expect(screen.queryByText("Other")).not.toBeInTheDocument();
+    });
+
+    it("falls back to the provider type for a blank name", () => {
+        renderHeader(credential({ provider: "openai", displayName: "   " }));
+        expect(screen.getByText("OpenAI")).toBeVisible();
+    });
+
     it("shows the masked key, edits the provider, and never asks for the plan status", () => {
         mockStatus.mockReturnValue({ data: undefined, isLoading: false });
         renderHeader(credential({ provider: "openai", apiKey: "sk-••••abcd" }));
 
+        expect(screen.getByText("OpenAI")).toBeVisible();
         expect(screen.getByText(/••••/)).toBeInTheDocument();
         expect(
             screen.getByRole("button", { name: "Edit provider" }),

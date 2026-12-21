@@ -7,9 +7,11 @@ import { Page } from "@components/ui/page";
 import { toast } from "@components/ui/toaster/use-toast";
 import {
     createOrUpdateOrganizationParameter,
+    getBYOK,
     type LLMConfigStatus,
 } from "@services/organizationParameters/fetch";
 import { OrganizationParametersConfigKey } from "@services/parameters/types";
+import { hashKey } from "@tanstack/react-query";
 import { ArrowLeftIcon } from "lucide-react";
 import { revalidateServerSidePath } from "src/core/utils/revalidate-server-side";
 
@@ -18,6 +20,7 @@ import { pickProbeModel } from "../_components/pick-probe-model";
 import { RotatePanel } from "../_components/rotate-panel";
 import { PROVIDER_LABELS } from "../_data/provider-labels";
 import type { BYOKConfig } from "../_types";
+import { credentialDisplayName, isEditableCredential } from "../_utils";
 
 /**
  * Routed provider-credential editor — the sibling of the routed model editor
@@ -37,7 +40,9 @@ export function ByokProviderPageClient({
     const router = useRouter();
 
     const credential = credentialId
-        ? existing?.credentials.find((c) => c.id === credentialId && !c.managed)
+        ? existing?.credentials.find(
+              (c) => c.id === credentialId && isEditableCredential(c),
+          )
         : undefined;
 
     // Probe what routing actually runs, not whatever sits first in the array —
@@ -92,13 +97,14 @@ export function ByokProviderPageClient({
                                 <ArrowLeftIcon />
                             </Button>
                         </Link>
-                        <Page.Title className="text-balance">
-                            Edit {providerLabel}
+                        <Page.Title className="text-balance wrap-anywhere">
+                            Edit{" "}
+                            {credentialDisplayName(credential) ?? providerLabel}
                         </Page.Title>
                     </div>
                     <Page.Description className="text-pretty">
-                        Update this provider&apos;s stored credentials. Leave
-                        the secret fields blank to keep the current ones.
+                        Leave the secret fields blank to keep the current
+                        credentials.
                     </Page.Description>
                 </Page.TitleContainer>
             </Page.Header>
@@ -108,24 +114,32 @@ export function ByokProviderPageClient({
                     credential={credential}
                     probeModelId={probeModelId}
                     onCancel={goBack}
-                    onSave={async (apiKey, settings) => {
-                        // Merge into the full v2 blob so the rotate only touches
-                        // THIS credential's secrets/settings (blank-secret keep
-                        // rule), leaving models + routing untouched.
-                        const blob = buildByokBlob(existing, {
-                            kind: "rotate",
-                            credentialId: credential.id,
-                            apiKey,
-                            settings,
-                        });
+                    onSave={async (edit) => {
                         try {
+                            const fresh = await getBYOK();
+                            const current = fresh?.credentials.find(
+                                (c) => c.id === credential.id,
+                            );
+                            if (
+                                !fresh ||
+                                !current ||
+                                hashKey([current]) !== hashKey([credential])
+                            ) {
+                                toast({
+                                    variant: "danger",
+                                    title: "This connection changed",
+                                    description:
+                                        "Refresh the page before editing it again.",
+                                });
+                                return;
+                            }
                             await createOrUpdateOrganizationParameter(
                                 OrganizationParametersConfigKey.BYOK_CONFIG,
-                                blob,
+                                buildByokBlob(fresh, edit),
                             );
                             toast({
                                 variant: "success",
-                                title: "Key updated",
+                                title: "Provider updated",
                             });
                             await revalidateServerSidePath("/byok");
                             router.push("/byok");

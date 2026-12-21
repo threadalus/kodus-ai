@@ -32,7 +32,7 @@ import {
     useKodusCreditBalance,
 } from "../_hooks/use-kodus-credit-balance";
 import type { BYOKCredential } from "../_types";
-import { maskKey } from "../_utils";
+import { credentialDisplayName, maskKey } from "../_utils";
 import { ProviderLogo } from "./provider-logo";
 
 /**
@@ -60,6 +60,7 @@ export function ProviderGroupHeader({
 }) {
     const providerLabel =
         PROVIDER_LABELS[credential.provider] ?? credential.provider;
+    const displayName = credentialDisplayName(credential);
     // A platform-funded credential (Kodus) carries no key: there is nothing
     // to mask and nothing to rotate — usage is billed to the org's credits.
     const platformFunded = isPlatformFundedProvider(credential.provider);
@@ -102,10 +103,16 @@ export function ProviderGroupHeader({
                                 className="size-9"
                             />
                             <span className="flex min-w-0 flex-col gap-0.5">
-                                <span className="text-text-primary text-sm font-semibold text-balance">
-                                    {providerLabel}
+                                <span className="text-text-primary text-sm font-semibold text-balance wrap-anywhere">
+                                    {displayName ?? providerLabel}
                                 </span>
                                 <span className="text-text-tertiary flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                                    {displayName && (
+                                        <>
+                                            <span>{providerLabel}</span>
+                                            <span aria-hidden>·</span>
+                                        </>
+                                    )}
                                     {platformFunded ? (
                                         <span
                                             className={`flex items-center gap-1.5 tabular-nums ${balanceTone}`}
@@ -115,8 +122,8 @@ export function ProviderGroupHeader({
                                                 ? `No credits yet · add some to start reviewing`
                                                 : credits.exhausted
                                                   ? credits.routedThroughKodus
-                                                    ? `Credits used up · reviews paused`
-                                                    : `Credits used up · nothing routed here`
+                                                      ? `Credits used up · reviews paused`
+                                                      : `Credits used up · nothing routed here`
                                                   : `${balanceLabel} credits · no key needed`}
                                         </span>
                                     ) : chatGptPlan ? (

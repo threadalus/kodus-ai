@@ -4,6 +4,7 @@ import { decrypt, encrypt } from '@libs/common/utils/crypto';
 import { OrganizationParametersKey } from '@libs/core/domain/enums';
 import type { BYOKConfig } from '@libs/llm/byok-config';
 import { CreateOrUpdateOrganizationParametersUseCase } from './create-or-update.use-case';
+import { FindByKeyOrganizationParametersUseCase } from './find-by-key.use-case';
 
 // The `kodus` (platform-funded) credential is cloud-only; the gate reads the
 // compiled-in EE environment, mocked here so the save path can be exercised
@@ -114,6 +115,94 @@ const v2 = (over: Partial<BYOKConfig> = {}): BYOKConfig => ({
 });
 
 describe('CreateOrUpdateOrganizationParametersUseCase — BYOK write path', () => {
+    describe('credential display names', () => {
+        const existing = v2({
+            credentials: [
+                {
+                    id: 'cred-openai',
+                    provider: 'openai',
+                    apiKey: encrypt('stored-key'),
+                    settings: { baseURL: 'https://proxy.example.com/v1' },
+                    displayName: 'Original',
+                },
+            ],
+            routing: { defaultModelId: 'model-a' },
+        });
+        const rename = (displayName: unknown) => ({
+            ...existing,
+            credentials: [
+                { ...existing.credentials[0], apiKey: '', displayName },
+            ],
+        });
+
+        it('trims the name and keeps the ciphertext, settings, models and routing', async () => {
+            const { useCase, persisted, organizationParametersService } =
+                buildUseCase(existing);
+            await saveByok(useCase, rename('  Meta Muse  '));
+
+            expect(persisted.value).toEqual({
+                ...existing,
+                credentials: [
+                    { ...existing.credentials[0], displayName: 'Meta Muse' },
+                ],
+            });
+
+            organizationParametersService.findByKey.mockResolvedValue({
+                configValue: persisted.value,
+            });
+            const reader = new FindByKeyOrganizationParametersUseCase(
+                organizationParametersService as any,
+            );
+            const result = await reader.execute(
+                OrganizationParametersKey.BYOK_CONFIG,
+                orgAndTeam,
+            );
+            expect(result?.configValue).toMatchObject({
+                credentials: [{ displayName: 'Meta Muse', apiKey: 'st...key' }],
+            });
+        });
+
+        it('keeps the saved name when a client omits it', async () => {
+            const { useCase, persisted } = buildUseCase(existing);
+            const incoming = rename(undefined);
+            delete incoming.credentials[0].displayName;
+            await saveByok(useCase, incoming);
+            expect(persisted.value.credentials[0].displayName).toBe('Original');
+        });
+
+        it('does not carry an omitted name across a provider change', async () => {
+            const { useCase, persisted } = buildUseCase(existing);
+            const incoming = rename(undefined);
+            delete incoming.credentials[0].displayName;
+            incoming.credentials[0].provider = 'anthropic';
+            incoming.credentials[0].apiKey = 'new-provider-key';
+            await saveByok(useCase, incoming);
+            expect(persisted.value.credentials[0]).not.toHaveProperty(
+                'displayName',
+            );
+        });
+
+        it('removes a cleared name', async () => {
+            const { useCase, persisted } = buildUseCase(existing);
+            await saveByok(useCase, rename('   '));
+            expect(persisted.value.credentials[0]).not.toHaveProperty(
+                'displayName',
+            );
+        });
+
+        it.each([123, null, 'two\nlines', 'x'.repeat(65)])(
+            'rejects an invalid name before saving (%p)',
+            async (name) => {
+                const { useCase, createOrUpdateConfig } =
+                    buildUseCase(existing);
+                await expect(saveByok(useCase, rename(name))).rejects.toThrow(
+                    BadRequestException,
+                );
+                expect(createOrUpdateConfig).not.toHaveBeenCalled();
+            },
+        );
+    });
+
     // ─────────────────────────────────────────────────────────────────────
     // Task 1: v2-aware encrypt/keep
     // ─────────────────────────────────────────────────────────────────────
@@ -573,7 +662,7 @@ describe('CreateOrUpdateOrganizationParametersUseCase — BYOK write path', () =
             await expect(saveByok(useCase, incoming)).rejects.toThrow();
         });
 
-        it('keeps each gateway on its own key when both are resubmitted blank', async () => {
+        it('keeps each gateway on its own key when both have the same name and blank keys', async () => {
             const fireworksCipher = encrypt('sk-fireworks');
             const togetherCipher = encrypt('sk-together');
             const existing = v2({
@@ -596,11 +685,13 @@ describe('CreateOrUpdateOrganizationParametersUseCase — BYOK write path', () =
                         id: 'cred-fireworks',
                         provider: 'openai_compatible',
                         apiKey: '',
+                        displayName: 'OpenCode',
                     },
                     {
                         id: 'cred-together',
                         provider: 'openai_compatible',
                         apiKey: '',
+                        displayName: 'OpenCode',
                     },
                 ],
                 models: [
@@ -616,8 +707,10 @@ describe('CreateOrUpdateOrganizationParametersUseCase — BYOK write path', () =
             await saveByok(useCase, incoming);
 
             // Matched by id, so each keeps what it had.
-            expect(persisted.value.credentials[0].apiKey).toBe(fireworksCipher);
-            expect(persisted.value.credentials[1].apiKey).toBe(togetherCipher);
+            expect(persisted.value.credentials).toEqual([
+                { ...incoming.credentials[0], apiKey: fireworksCipher },
+                { ...incoming.credentials[1], apiKey: togetherCipher },
+            ]);
         });
 
         it('keeps Bedrock aws* secrets (in settings) on a blank resubmit', async () => {
@@ -1151,6 +1244,16 @@ describe('platform-funded (`kodus`) credential — keyless by design, cloud-only
         expect(cred.managed).toBeUndefined();
     });
 
+    it('keeps the Kodus name even if the client sends a display name', async () => {
+        const { useCase, persisted } = buildUseCase();
+        const config = kodusConfig();
+        config.credentials[0].displayName = 'My provider';
+        await saveByok(useCase, config);
+        expect(persisted.value.credentials[0]).not.toHaveProperty(
+            'displayName',
+        );
+    });
+
     it('is refused for an org outside the private alpha (gate off), naming the alpha', async () => {
         const gate = { isEnabledFor: jest.fn(async () => false) };
         const { useCase, createOrUpdateConfig } = buildUseCase(undefined, {
@@ -1221,6 +1324,7 @@ describe('ChatGPT plan (`chatgpt_plan`) credential — keyless, tokens live else
         await saveByok(
             useCase,
             planConfig({
+                displayName: 'My provider',
                 apiKey: 'sk-sent-by-client',
                 settings: { organizationId: 'org-victim', awsBearerToken: 'plaintext-aws' },
             }),

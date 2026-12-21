@@ -21,6 +21,22 @@ jest.mock("@components/ui/magic-modal", () => ({
 }));
 
 describe("ModelRow", () => {
+    it("shows the name of the model's own connection under its model label", () => {
+        const model = { id: "m1", model: "gpt-5", credentialId: "b" };
+        const config: BYOKConfig = {
+            version: 2,
+            credentials: [
+                { id: "a", provider: "openai", displayName: "Other" },
+                { id: "b", provider: "openai", displayName: "Meta Muse" },
+            ],
+            models: [model],
+        };
+        render(<ModelRow model={model} label="GPT-5" config={config} />);
+        expect(screen.getByText("GPT-5")).toBeVisible();
+        expect(screen.getByText("Meta Muse")).toBeVisible();
+        expect(screen.queryByText("Other")).not.toBeInTheDocument();
+    });
+
     it("names the model in the delete confirmation as the row shows it", async () => {
         const model = {
             id: "m1",
