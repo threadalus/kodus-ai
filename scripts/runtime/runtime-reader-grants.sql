@@ -1,8 +1,9 @@
 -- What the product API's read-only role (kodus_runtime_reader, API_RUNTIME_DATABASE_READ_URL)
 -- may read in the Runtime database (ADR-025): SELECT on these tables and views only, and
 -- only scope/org/cleared_at of runtime_stops (fail-closed external admission). No write
--- grant of any kind. Idempotent; run against the Runtime database after the Runtime's first
--- boot of each release (the Runtime creates the tables). Applied by dev-runtime-users.sh and,
+-- grant of any kind. Idempotent. The Runtime's schema runner applies it after the migrations on
+-- every boot when the role exists (apps/runtime/src/shared/persistence/reader-grants.ts; the
+-- control plane image carries this file). Also applied by dev-runtime-users.sh and,
 -- in the integration suite, by runtime-reader-grants.integration.spec.ts.
 DO $$
 DECLARE t text;
@@ -35,6 +36,7 @@ BEGIN
       'runtime_suite_runs', 'runtime_suite_shards', 'runtime_suite_results', 'runtime_suite_baselines', 'runtime_suite_spec_stats',
       -- The shadow check of selection (v57, D14): the product issues the queued shadows and shows what selection missed and whether it is off.
       'runtime_suite_specs', 'runtime_suite_flows', 'runtime_suite_flow_specs', 'runtime_suite_spec_events', 'runtime_suite_main_observations',
+      'runtime_suite_test_quarantine', 'runtime_suite_test_quarantine_events', 'runtime_suite_quarantine_policy', 'runtime_suite_quarantine_policy_events',
       'runtime_suite_shadows', 'runtime_suite_selection_state',
       -- The serving revision of each environment's active setup (v75): the product reads the revision a preview or Run is served from.
       'runtime_environment_serving_revisions'
@@ -69,6 +71,12 @@ BEGIN
     -- and issues the command; the environment page reads the newest one's state and reason (v62). Never the bake fingerprint.
     IF to_regclass('runtime.runtime_suite_baseline_requests') IS NOT NULL THEN
       EXECUTE 'GRANT SELECT (suite_run_id, environment_id, organization_id, repository_id, main_sha, state, reason, requested_at) ON runtime.runtime_suite_baseline_requests TO kodus_runtime_reader';
+    END IF;
+    -- The perRun pools an org may be placed on: their class's VM shape is the machine size they serve, and the account's
+    -- ceiling (status.maxHosts) whether a Run's two VMs fit (pg-runtime-cell.reader.ts). The spec is also read for its
+    -- admission list; a pool spec holds no secret (libs/runtime/fleet/pool.ts). No write.
+    IF to_regclass('runtime.runtime_host_pools') IS NOT NULL THEN
+      EXECUTE 'GRANT SELECT (pool_id, status, cordoned_at, provider, scope, spec, lifecycle) ON runtime.runtime_host_pools TO kodus_runtime_reader';
     END IF;
     IF to_regclass('runtime.runtime_stops') IS NOT NULL THEN
       EXECUTE 'GRANT SELECT (scope, organization_id, cleared_at) ON runtime.runtime_stops TO kodus_runtime_reader';

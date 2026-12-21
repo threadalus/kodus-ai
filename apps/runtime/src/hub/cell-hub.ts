@@ -1,7 +1,8 @@
 import type { BrowserExploreRequest, BrowserExploreResult } from '@libs/runtime/contracts/browser-exploration';
 import type { BakeOutcome, BakeRequest, Blocked, Claim, Consumer, EnvError, ExecRequest, LeaseRenewal, ProbeOutcome, StepResult } from '@libs/runtime/environment';
 import type { Probe } from '@libs/runtime/probe';
-import { cellProtocolOf, decodeFrame, Envelope, type EvidenceRequest, type ExercisedRequest, type ExercisedResult, helloVersionRefusal, HUB_CELL_PROTOCOLS, hubAccepts, type MachineSize, MessageBody, MessageType, MIN_CELL_PROTOCOL_VERSION, PROTOCOL_VERSION, SANDBOX_ENVIRONMENT_ID, SUPPORTED_VERSIONS, type SandboxOp, type SandboxResult, type SnapshotPurpose, type ToolLayerPlan } from '@libs/runtime/protocol';
+import { cellProtocolOf, decodeFrame, Envelope, MAX_BAKE_FAILURE_DETAIL, type EvidenceRequest, type ExercisedRequest, type ExercisedResult, helloVersionRefusal, HUB_CELL_PROTOCOLS, hubAccepts, type MachineSize, MessageBody, MessageType, MIN_CELL_PROTOCOL_VERSION, PROTOCOL_VERSION, SANDBOX_ENVIRONMENT_ID, SUPPORTED_VERSIONS, type SandboxOp, type SandboxResult, type SnapshotPurpose, type ToolLayerPlan } from '@libs/runtime/protocol';
+import { redactedOneLine } from '@libs/runtime/redaction';
 import type { RunStreamEvent, RunStreamStore } from '@libs/runtime/run';
 import { RuntimeMetrics } from '@libs/runtime/telemetry';
 
@@ -316,7 +317,7 @@ export class CellHub {
                 if (conn.closed || !this.connections.isCurrent(conn)) return;
                 await this.syncEvictedBuildStates(conn, body);
                 // Only a cell whose hello this hub accepted hostHardening from sends it.
-                if (body.host) this.reportHost(conn, body.host);
+                if (body.host) await this.reportHost(conn, body.host);
                 // Only a cell whose hello this hub accepted cellMemory from sends it (ADR-070).
                 this.claims.memory.report(conn.cred.cellId, body.memory, body.claims.map((c) => c.claimId), (this.opts.now?.() ?? new Date()).getTime(),
                     body.freeSlots,
@@ -387,7 +388,9 @@ export class CellHub {
                 // A bake the hub accepted ended with no image: said at the hub, where the cell's own log is lost with its host.
                 const body = msg.body as MessageBody<'image.bake_failed'>;
                 const refused = this.images.recordBakeFailed({ cellId: conn.cred.cellId, owner: conn.cred.owner, orgId: conn.cred.orgId, features: conn.features }, body);
-                const fields = { cellId: conn.cred.cellId, orgId: body.orgId, environmentId: body.environmentId, sha: body.sha, reason: body.reason };
+                // detail (feature bakeFailureDetail): the bake's error text, redacted by the cell; redacted and folded again here.
+                const detail = redactedOneLine(body.detail, MAX_BAKE_FAILURE_DETAIL);
+                const fields = { cellId: conn.cred.cellId, orgId: body.orgId, environmentId: body.environmentId, sha: body.sha, reason: body.reason, ...(detail ? { detail } : {}) };
                 if (refused) {
                     this.log('warn', 'image.bake_failed.refused', { ...fields, code: refused.code });
                     return this.connections.nack(conn, msg.id, refused.code, refused.message);
@@ -480,16 +483,30 @@ export class CellHub {
 
     /**
      * A microVM cell's host (SMT, KSM, swap, unmitigated CPU vulnerabilities, microcode, its policy), logged when it
-     * changes. A Kodus-owned cell mixes orgs on its host: one that reports a dedicated policy with any of them on is an
-     * alarm, since a shared cell refuses that host at start.
+     * changes. A Kodus-owned cell that is not bound to one key can mix orgs on its host: one that reports a dedicated
+     * policy with any of them on is an alarm, since a shared cell refuses that host at start. A bound cell (a fleet
+     * host made for one Run, setup, template or suite shard of one org) only takes claims of its key, so the same
+     * report is info. The binding is the hub's, read from the cell's row at its hello, never the cell's word.
      */
-    private reportHost(conn: CellConnection, host: NonNullable<MessageBody<'heartbeat'>['host']>): void {
+    private async reportHost(conn: CellConnection, host: NonNullable<MessageBody<'heartbeat'>['host']>): Promise<void> {
         const key = JSON.stringify(host);
         if (this.hosts.get(conn) === key) return;
         this.hosts.set(conn, key);
         const unsafe = host.smt !== 'off' || host.ksm !== 'off' || host.swap !== 'off' || host.vulnerable.length > 0;
-        const shared = conn.cred.owner === 'kodus' && host.policy === 'dedicated' && unsafe;
-        this.log(shared ? 'warn' : 'info', shared ? 'cell.host.unsafe_shared' : 'cell.host', { cellId: conn.cred.cellId, owner: conn.cred.owner, ...host, ...(shared ? { alarm: true } : {}) });
+        const exposed = conn.cred.owner === 'kodus' && host.policy === 'dedicated' && unsafe;
+        // A failed read never costs the heartbeat its ack or memory report: the host counts as unbound, so the report still alarms.
+        const bound = exposed && !!(await this.store.session(conn.cred.cellId).catch((e: unknown) => {
+            this.log('warn', 'cell.host.binding_unread', { cellId: conn.cred.cellId, error: (e as Error).message });
+            return null;
+        }))?.boundKey;
+        const shared = exposed && !bound;
+        this.log(shared ? 'warn' : 'info', shared ? 'cell.host.unsafe_shared' : 'cell.host', {
+            cellId: conn.cred.cellId,
+            owner: conn.cred.owner,
+            ...host,
+            ...(bound ? { bound: true } : {}),
+            ...(shared ? { alarm: true } : {}),
+        });
     }
 
     private onHello(conn: CellConnection, msg: Envelope<'hello'>): Promise<void> {

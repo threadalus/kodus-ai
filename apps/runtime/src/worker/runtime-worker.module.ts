@@ -13,7 +13,7 @@ import { PgRunProjectionStore } from '@libs/runtime/run/adapters/pg-run-projecti
 import { PgSql } from '@libs/runtime/run/adapters/pg-sql';
 import { RuntimeMetrics } from '@libs/runtime/telemetry';
 import { configureDegrade } from '../shared/observability/degrade';
-import { RuntimeLogger } from '../shared/observability/logger';
+import { placementLog, RuntimeLogger } from '../shared/observability/logger';
 
 import { PgCellDirectory, pgTransaction } from '../shared/persistence/cell-directory';
 import { PgHostPoolReader } from '../shared/persistence/host-pools';
@@ -44,6 +44,9 @@ import { CELL_DATA_PURGER, CLAIM_RELEASER, CONSUMER_LOCKS, EGRESS_POLICY_PUSHER,
 import { RUNTIME_RUN_RETRY_EXCHANGE } from '@libs/runtime/run/run-messages';
 import { RuntimeRunRetry } from './consumer/runtime-run-retry';
 import { canaryKeyFrom, hubEnvironments, loadRecordedTurns, poolCellOf, RUN_DEPS_FACTORY, RunDependenciesFactory } from './dbos/run-deps.factory';
+import { PgExecutorRegistry } from '../shared/persistence/executor-registry';
+import { EcsTaskProtection } from './drain/ecs-protection';
+import { amqpIntake, DRAIN_MAX_MINUTES, ExecutorLifecycle, executorLifecycleIdentity, RUN_ENGINE_EXECUTORS } from './drain/executor-lifecycle';
 import { RUN_ENGINE_LOCKS, RUN_ENGINE_RETENTION, RUN_ENGINE_STUCK, RUN_ENGINE_WORKFLOW_RETENTION, RunEngineService } from './dbos/run-engine.service';
 import { PgSuiteRuns } from './suite/pg-suite-runs';
 import { PgSuiteSelectionState } from './suite/pg-suite-shadows';
@@ -206,7 +209,7 @@ export class RuntimeWorkerModule implements OnApplicationShutdown {
                         new HubClient({
                             tls: config.tls?.workerCert && config.tls.workerKey ? { cert: config.tls.workerCert, key: config.tls.workerKey, ca: config.tls.ca } : undefined,
                             testOnlyToken: config.testOnlyPlaintext?.internalToken,
-                            cellDirectory: new PgCellDirectory(pool, { sharedClaimCap: config.orgSharedClaimCap, inTransaction: pgTransaction(pool), pools: new PgHostPoolReader(pool) }),
+                            cellDirectory: new PgCellDirectory(pool, { sharedClaimCap: config.orgSharedClaimCap, inTransaction: pgTransaction(pool), pools: new PgHostPoolReader(pool), log: placementLog('runtime-worker') }),
                             hubBaseUrl: config.hubUrl,
                         }),
                 },
@@ -214,7 +217,7 @@ export class RuntimeWorkerModule implements OnApplicationShutdown {
                     provide: ADMISSION_COORDINATOR,
                     inject: [RUNTIME_PG_POOL, HUB_CLIENT, LOCK_SCOPED_PG],
                     useFactory: (pool: Pool, hub: HubClient, sql: LockScopedPg) => config.durableAdmission
-                        ? new AdmissionCoordinator(new PgAdmissionStore(pool, sql), new HubPhysicalAdmissionClient(hub, new PgPhysicalAdmissionDirectory(sql, { sharedClaimCap: config.orgSharedClaimCap, inTransaction: fn => sql.transaction(fn), pools: new PgHostPoolReader(pool) })), config.admission)
+                        ? new AdmissionCoordinator(new PgAdmissionStore(pool, sql), new HubPhysicalAdmissionClient(hub, new PgPhysicalAdmissionDirectory(sql, { sharedClaimCap: config.orgSharedClaimCap, inTransaction: fn => sql.transaction(fn), pools: new PgHostPoolReader(pool), log: placementLog('runtime-worker') })), config.admission)
                         : undefined,
                 },
                 {
@@ -280,7 +283,7 @@ export class RuntimeWorkerModule implements OnApplicationShutdown {
                             // Run mode: the same suite service, as a stage of the Run (docs/runtime/e2e-suites.md section 10.2).
                             suite: (factory) => {
                                 const runs = new PgSuiteRuns(pool);
-                                return new SuiteRunStage(buildSuiteService({ pool, deps: factory, setups, runs, amqp, maxHosts: config.suiteMaxHosts, baselineCadenceHours: config.suiteBaselineCadenceHours, sharedPrImage: config.suiteSharedPrImage, ...(store ? { evidence: store } : {}) }), runs);
+                                return new SuiteRunStage(buildSuiteService({ pool, deps: factory, setups, runs, amqp, maxHosts: config.suiteMaxHosts, baselineCadenceHours: config.suiteBaselineCadenceHours, sharedPrImage: config.suiteSharedPrImage, shortCypressBatches: config.suiteShortCypressBatches, ...(store ? { evidence: store } : {}) }), runs);
                             },
                         });
                     },
@@ -340,7 +343,7 @@ export class RuntimeWorkerModule implements OnApplicationShutdown {
                     provide: SUITE_SERVICE,
                     inject: [RUNTIME_PG_POOL, RUN_DEPS_FACTORY, ENVIRONMENT_SETUP_STORE, SUITE_RUNS, AmqpConnection, EVIDENCE_STORE],
                     useFactory: (pool: Pool, deps: RunDependenciesFactory, setups: EnvironmentSetupStore, runs: PgSuiteRuns, amqp: AmqpConnection, evidence: EvidenceStore) =>
-                        buildSuiteService({ pool, deps, setups, runs, amqp, maxHosts: config.suiteMaxHosts, baselineCadenceHours: config.suiteBaselineCadenceHours, sharedPrImage: config.suiteSharedPrImage, evidence }),
+                        buildSuiteService({ pool, deps, setups, runs, amqp, maxHosts: config.suiteMaxHosts, baselineCadenceHours: config.suiteBaselineCadenceHours, sharedPrImage: config.suiteSharedPrImage, shortCypressBatches: config.suiteShortCypressBatches, evidence }),
                 },
                 { provide: ORGANIZATION_PURGE_STORE, inject: [RUNTIME_PG_POOL], useFactory: (pool: Pool) => new PgOrganizationPurgeStore(pool) },
                 { provide: CLAIM_RELEASER, inject: [HUB_CLIENT], useFactory: (hub: HubClient) => new HubClaimReleaser(hub) },
@@ -411,6 +414,28 @@ export class RuntimeWorkerModule implements OnApplicationShutdown {
                     useFactory: (hub: HubClient, pool: Pool) => new PullRequestSessions(hub, new PgSnapshotPlacements(pool), (msg, meta) => new Logger('PullRequestSessions').log({ msg, ...meta })),
                 },
                 EnvSessionListener,
+                {
+                    // This task's executor row, heartbeat, fence and drain (worker/drain). With a fixed RUNTIME_EXECUTOR_ID the row is
+                    // a record only: nothing drains, nothing fences, and maintenance is not gated.
+                    provide: RUN_ENGINE_EXECUTORS,
+                    inject: [RUNTIME_PG_POOL, AmqpConnection],
+                    useFactory: (pool: Pool, amqp: AmqpConnection) => {
+                        const logger = new Logger('ExecutorLifecycle');
+                        const log = (fields: { msg: string } & Record<string, unknown>) => logger.log(fields);
+                        const warn = (fields: { msg: string } & Record<string, unknown>) => logger.warn(fields);
+                        return new ExecutorLifecycle(
+                            new PgExecutorRegistry(pool),
+                            executorLifecycleIdentity(config),
+                            {
+                                drainMaxMs: DRAIN_MAX_MINUTES * 60_000,
+                                protection: new EcsTaskProtection(config.ecsTaskProtection, log, warn),
+                                intake: amqpIntake(amqp),
+                                log,
+                                warn,
+                            },
+                        );
+                    },
+                },
                 RunEngineService,
                 runtimeCommandHandlersProvider,
                 { provide: RUN_PUBLISH_REQUESTER, inject: [AmqpConnection], useFactory: (amqp: AmqpConnection) => new AmqpPublishRequester(amqp) },

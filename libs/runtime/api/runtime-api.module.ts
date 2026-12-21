@@ -124,10 +124,12 @@ import {
     RUNTIME_API_CONFIG,
     RUNTIME_CELL_READER,
     RUNTIME_SANDBOX_CELL_FACTS_READER,
+    RUNTIME_MACHINE_GRANT_READER,
     RUNTIME_CELL_TOKEN_READER,
     RUNTIME_CLOCK,
     RUNTIME_ENVIRONMENT_READER,
     RUNTIME_GIT_PORT,
+    type RuntimeEnvironmentSetupReader, type RuntimeGitPort,
     RUNTIME_LLM_PROVIDER,
     RUNTIME_LLM_USAGE_STORE,
     RUNTIME_REPO_TOKEN_ISSUER,
@@ -148,6 +150,7 @@ import {
     RUNTIME_TEMPLATE_READER,
     RUNTIME_LESSON_READER,
     RUNTIME_ORG_REPOSITORIES,
+    RUNTIME_MERGE_UNAVAILABLE_CHECK,
     type RuntimeApiConfig,
     RUNTIME_EGRESS_READER,
     RUNTIME_CLAIM_USAGE_READER,
@@ -189,7 +192,7 @@ import {
 } from './infrastructure/typeorm-runtime-product.stores';
 import { TypeOrmRuntimeLlmBudgetStore } from './infrastructure/typeorm-llm-budget.store';
 import { PgBuildStateEvictionReader, PgEnvironmentSetupReader, PgLessonReader, PgTemplateReader, ProjectionEnvironmentReader, ReadOnlyRunProjectionStore } from './infrastructure/pg-runtime-readers';
-import { PgRuntimeCellReader, PgRuntimeCellTokenReader, PgSandboxCellFactsReader } from './infrastructure/pg-runtime-cell.reader';
+import { PgRuntimeCellReader, PgRuntimeCellTokenReader, PgRuntimeMachineGrantReader, PgSandboxCellFactsReader } from './infrastructure/pg-runtime-cell.reader';
 import { loadDashboardUrl, loadPushSetupConfig, loadRuntimeApiConfig, loadWebhookReconcilerConfig } from './infrastructure/runtime-api.config';
 import { RuntimeReadDb } from './infrastructure/runtime-read-db';
 import { RuntimeProductRetentionCron } from './infrastructure/runtime-product-retention.cron';
@@ -204,9 +207,11 @@ import { RuntimeCliOrJwtGuard } from './infrastructure/runtime-cli-auth.guard';
 import { ByokRuntimeAgentRunnerFactory, ByokRuntimeLlmProvider, permissionSlotResolver } from './infrastructure/byok-runtime-llm.provider';
 import { CodeManagementRepoTokenIssuer, CodeManagementSourceTarballAdapter } from './infrastructure/repo-token-issuer.adapter';
 import { DevStubRepoTokenIssuer, DevStubRuntimeGit, devGitStubFile } from './infrastructure/dev-stub-git.adapter';
+import { SubmoduleAwareRepoTokenIssuer } from './application/submodule-tokens';
 import { RUNTIME_PLATFORM_RESOLVER, RuntimeRunEnqueuer } from './application/runtime-run-enqueuer.service';
 import { RuntimeDefaultBranchPushSetup } from './application/default-branch-push-setup.service';
 import { RuntimeSetupRequester } from './application/runtime-setup-requester.service';
+import { RuntimeMachineCapacity } from './application/runtime-machine-capacity.service';
 import { RuntimeEnvToolsService } from './application/env-tools.service';
 import { ListRuntimeAuditUseCase } from './application/use-cases/env-audit.use-case';
 import { RUNTIME_ENV_AUDIT_STORE, RUNTIME_ENV_SESSION_PORT } from './domain/env-tools';
@@ -228,12 +233,13 @@ import { PgSuiteReader } from './infrastructure/pg-suite.reader';
 import { RUNTIME_SUITE_READER } from './domain/suite';
 import { RuntimeSuiteRetrier } from './application/suite-retrier.service';
 import { RuntimeSuiteSelection } from './application/suite-selection.service';
-import { GetRuntimeEnvironmentSuiteUseCase, GetRuntimeRunSuiteArtifactUseCase, GetRuntimeRunSuiteUseCase, ResumeSuiteSelectionUseCase, RetryRuntimeRunSuiteUseCase } from './application/use-cases/suite.use-cases';
+import { GetRuntimeEnvironmentSuiteUseCase, GetRuntimeRunSuiteArtifactUseCase, GetRuntimeRunSuiteUseCase, ResumeSuiteSelectionUseCase, SuiteBenchmarkUseCase, RetryRuntimeRunSuiteUseCase } from './application/use-cases/suite.use-cases';
 import { RuntimeSuiteShadowRequests } from './application/suite-shadow-requests.service';
 import { PgTemplateSetupReader } from './infrastructure/pg-template-setup.reader';
 import { RuntimeSuiteBaselineRequests } from './application/suite-baseline-requests.service';
 import { RuntimeSuiteCiTrigger } from './application/suite-ci-trigger.service';
 import { RuntimeSuiteInputs } from './application/suite-inputs.service';
+import { MergeUnavailableCheck } from './infrastructure/merge-unavailable-check';
 import { RuntimeSuiteRequester } from './application/suite-requester.service';
 import { RuntimeTemplateSetupRequests } from './application/template-setup-requests.service';
 import { PgExternalStopReader } from './infrastructure/pg-external-stop.reader';
@@ -277,6 +283,7 @@ const useCases = [
     GetRuntimeRunSuiteArtifactUseCase,
     GetRuntimeEnvironmentSuiteUseCase,
     ResumeSuiteSelectionUseCase,
+    SuiteBenchmarkUseCase,
     SuiteCatalogUseCases,
     ApproveForkRunUseCase,
     ApproveEgressUseCase,
@@ -454,6 +461,7 @@ const useCases = [
         RuntimeSuiteSelection,
         RuntimeSuiteInputs,
         EnvironmentBindingInputs,
+        { provide: RUNTIME_MERGE_UNAVAILABLE_CHECK, useClass: MergeUnavailableCheck },
         RuntimeSuiteRequester,
         RuntimeSuiteCiTrigger,
         {
@@ -512,6 +520,12 @@ const useCases = [
             useFactory: (db: RuntimeReadDb) => new PgSandboxCellFactsReader(db),
         },
         {
+            provide: RUNTIME_MACHINE_GRANT_READER,
+            inject: [RuntimeReadDb],
+            useFactory: (db: RuntimeReadDb) => new PgRuntimeMachineGrantReader(db),
+        },
+        RuntimeMachineCapacity,
+        {
             provide: RUNTIME_CELL_READER,
             inject: [RuntimeReadDb],
             useFactory: (db: RuntimeReadDb) => new PgRuntimeCellReader(db),
@@ -536,10 +550,11 @@ const useCases = [
         },
         {
             provide: RUNTIME_REPO_TOKEN_ISSUER,
-            inject: [CodeManagementRepoTokenIssuer],
-            useFactory: (real: CodeManagementRepoTokenIssuer) => {
+            inject: [CodeManagementRepoTokenIssuer, RUNTIME_GIT_PORT, RUNTIME_ENVIRONMENT_SETUP_READER],
+            useFactory: (real: CodeManagementRepoTokenIssuer, git: RuntimeGitPort, setups: RuntimeEnvironmentSetupReader) => {
                 const file = devGitStubFile();
-                return file ? new DevStubRepoTokenIssuer(file, real) : real;
+                // Every token minted for a claim bundles the submodules the recipe lists (submodule-tokens.ts).
+                return new SubmoduleAwareRepoTokenIssuer(file ? new DevStubRepoTokenIssuer(file, real) : real, git, setups);
             },
         },
         {

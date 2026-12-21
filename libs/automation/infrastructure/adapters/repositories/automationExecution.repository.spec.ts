@@ -179,11 +179,13 @@ describe('AutomationExecutionRepository.findEligiblePullRequestRefsForApprovalBy
                 repositoryId: 'repo-1',
                 pullRequestNumber: '7',
                 mayAllowNoComments: true,
+                kodyApproved: true,
             },
             {
                 repositoryId: 'repo-1',
                 pullRequestNumber: 8,
                 mayAllowNoComments: null,
+                kodyApproved: null,
             },
             { repositoryId: '', pullRequestNumber: '56' },
             { repositoryId: 'repo-c', pullRequestNumber: 'NaN' },
@@ -200,11 +202,13 @@ describe('AutomationExecutionRepository.findEligiblePullRequestRefsForApprovalBy
                 repositoryId: 'repo-1',
                 pullRequestNumber: 7,
                 mayAllowNoComments: true,
+                kodyApproved: true,
             },
             {
                 repositoryId: 'repo-1',
                 pullRequestNumber: 8,
                 mayAllowNoComments: false,
+                kodyApproved: false,
             },
         ]);
 
@@ -221,6 +225,11 @@ describe('AutomationExecutionRepository.findEligiblePullRequestRefsForApprovalBy
         expect(queryBuilder.addSelect).toHaveBeenCalledWith(
             expect.stringContaining("'approvalDecision'->>'kind'"),
             'mayAllowNoComments',
+        );
+        // #3101: any run in the window whose approval was Kody's own.
+        expect(queryBuilder.addSelect).toHaveBeenCalledWith(
+            `BOOL_OR(("success"."dataExecution"->'kodyApproved') IS NOT NULL OR ("success"."dataExecution"->'approvalDecision'->>'kind') = 'approve' OR ("success"."dataExecution"->'approvalDecision'->>'alreadyApproved') = 'true' OR ("success"."dataExecution"->'approvalRecheck'->>'kind') = 'approve' OR ("success"."dataExecution"->'approvalRecheck'->'lastApproved') IS NOT NULL)`,
+            'kodyApproved',
         );
         expect(queryBuilder.setParameters).toHaveBeenCalledWith(
             expect.objectContaining({
@@ -273,91 +282,78 @@ describe('AutomationExecutionRepository.hasPullRequestExecutionWithDataKey', () 
 });
 
 describe('AutomationExecutionRepository.update (#47)', () => {
+    const makeUpdateRepo = (result: { affected: number; raw?: unknown[] }) => {
+        const qb = {
+            update: jest.fn().mockReturnThis(),
+            set: jest.fn().mockReturnThis(),
+            where: jest.fn().mockReturnThis(),
+            setParameter: jest.fn().mockReturnThis(),
+            returning: jest.fn().mockReturnThis(),
+            execute: jest.fn().mockResolvedValue(result),
+        };
+        const findOne = jest.fn();
+        const repo = new AutomationExecutionRepository({
+            createQueryBuilder: jest.fn().mockReturnValue(qb),
+            findOne,
+        } as any);
+        return { qb, findOne, repo };
+    };
+
     it('guards non-terminal status updates against overwriting terminal rows and reloads by uuid', async () => {
-        const update = jest.fn().mockResolvedValue({ affected: 1 });
-        const findOne = jest.fn().mockResolvedValue({
+        const { qb, findOne, repo } = makeUpdateRepo({ affected: 1 });
+        findOne.mockResolvedValue({
             uuid: 'exec-1',
             status: AutomationStatus.IN_PROGRESS,
         });
-        const repo = new AutomationExecutionRepository({
-            update,
-            findOne,
-        } as any);
 
         const updated = await repo.update(
             { uuid: 'exec-1' },
             { status: AutomationStatus.IN_PROGRESS },
         );
 
-        expect(update).toHaveBeenCalledWith(
+        expect(qb.where).toHaveBeenCalledWith(
             expect.objectContaining({
                 uuid: 'exec-1',
-                status: expect.objectContaining({
-                    _type: 'not',
-                }),
+                status: expect.objectContaining({ _type: 'not' }),
             }),
-            { status: AutomationStatus.IN_PROGRESS },
         );
-        expect(findOne).toHaveBeenCalledWith({
-            where: { uuid: 'exec-1' },
+        expect(qb.set).toHaveBeenCalledWith({
+            status: AutomationStatus.IN_PROGRESS,
         });
+        expect(findOne).toHaveBeenCalledWith({ where: { uuid: 'exec-1' } });
         expect(updated?.status).toBe(AutomationStatus.IN_PROGRESS);
     });
 
     it('guards terminal status updates against overwriting an already-terminal row', async () => {
-        const update = jest.fn().mockResolvedValue({ affected: 0 });
-        const findOne = jest.fn();
-        const repo = new AutomationExecutionRepository({
-            update,
-            findOne,
-        } as any);
+        const { qb, findOne, repo } = makeUpdateRepo({ affected: 0 });
 
         const updated = await repo.update(
             { uuid: 'exec-1' },
             { status: AutomationStatus.SUCCESS },
         );
 
-        expect(update).toHaveBeenCalledWith(
+        expect(qb.where).toHaveBeenCalledWith(
             expect.objectContaining({
                 uuid: 'exec-1',
-                status: expect.objectContaining({
-                    _type: 'not',
-                }),
+                status: expect.objectContaining({ _type: 'not' }),
             }),
-            { status: AutomationStatus.SUCCESS },
         );
         expect(findOne).not.toHaveBeenCalled();
         expect(updated).toBeNull();
     });
 
     it('uses UPDATE RETURNING for non-uuid filters so it reloads the exact updated row', async () => {
-        const qb = {
-            update: jest.fn().mockReturnThis(),
-            set: jest.fn().mockReturnThis(),
-            where: jest.fn().mockReturnThis(),
-            returning: jest.fn().mockReturnThis(),
-            execute: jest.fn().mockResolvedValue({
-                affected: 1,
-                raw: [
-                    {
-                        uuid: 'exec-2',
-                        pullRequestNumber: 7,
-                        repositoryId: 'repo-1',
-                        status: AutomationStatus.IN_PROGRESS,
-                    },
-                ],
-            }),
-        };
-        const findOne = jest.fn().mockResolvedValue({
+        const row = {
             uuid: 'exec-2',
             pullRequestNumber: 7,
             repositoryId: 'repo-1',
             status: AutomationStatus.IN_PROGRESS,
+        };
+        const { qb, findOne, repo } = makeUpdateRepo({
+            affected: 1,
+            raw: [row],
         });
-        const repo = new AutomationExecutionRepository({
-            createQueryBuilder: jest.fn().mockReturnValue(qb),
-            findOne,
-        } as any);
+        findOne.mockResolvedValue(row);
 
         const updated = await repo.update(
             {
@@ -369,9 +365,123 @@ describe('AutomationExecutionRepository.update (#47)', () => {
         );
 
         expect(qb.returning).toHaveBeenCalledWith('*');
-        expect(findOne).toHaveBeenCalledWith({
-            where: { uuid: 'exec-2' },
-        });
+        expect(findOne).toHaveBeenCalledWith({ where: { uuid: 'exec-2' } });
         expect(updated?.uuid).toBe('exec-2');
     });
+});
+
+describe('CLI history count', () => {
+    it.each([
+        [0, 0, 0, 0],
+        [0, 1, 1, 0],
+        [2, 1, 3, 0],
+        [0, 2, 3, 1],
+        [4, 0, 3, 1],
+        [2, 2, 6, 1],
+    ])(
+        'offset %i with %i rows gives %i using %i counts',
+        async (skip, rows, total, counts) => {
+            const { repository, queryBuilder } = makeRepository();
+            const getRawOne = jest
+                .fn()
+                .mockResolvedValue({ cnt: String(total) });
+            const page = {
+                ...queryBuilder,
+                addOrderBy: jest.fn().mockReturnThis(),
+                limit: jest.fn().mockReturnThis(),
+                offset: jest.fn().mockReturnThis(),
+            };
+            const leftJoin = jest.fn().mockReturnThis();
+            const clone = jest.fn().mockReturnValue(page);
+            Object.assign(queryBuilder, {
+                leftJoin,
+                clone,
+                getRawOne,
+            });
+            queryBuilder.getMany.mockResolvedValue(
+                Array.from({ length: rows }, (_, i) => ({ uuid: String(i) })),
+            );
+            const result =
+                await repository.findCliReviewExecutionsByOrganization({
+                    organizationAndTeamData: {
+                        organizationId: 'org',
+                        teamId: 'team',
+                    },
+                    repositoryId: 'repo',
+                    userEmail: 'user@example.com',
+                    since: new Date(0),
+                    skip,
+                    take: 2,
+                });
+            expect(result.total).toBe(total);
+            expect(result.data).toHaveLength(rows);
+            expect(getRawOne).toHaveBeenCalledTimes(counts);
+            expect(leftJoin.mock.calls).toEqual([
+                ['automation_execution.teamAutomation', 'teamAutomation'],
+                ['teamAutomation.team', 'team'],
+                ['team.organization', 'organization'],
+            ]);
+            expect(queryBuilder.where.mock.calls).toEqual([
+                ['automation_execution.origin = :origin', { origin: 'cli' }],
+            ]);
+            expect(
+                queryBuilder.andWhere.mock.calls.map(([sql, params]) => [
+                    sql.replace(/\s+/g, ' '),
+                    params,
+                ]),
+            ).toEqual([
+                [
+                    `(organization.uuid = :organizationId OR "automation_execution"."dataExecution"->'organizationAndTeamData'->>'organizationId' = :organizationId::text)`,
+                    { organizationId: 'org' },
+                ],
+                [
+                    `(team.uuid = :teamId OR "automation_execution"."dataExecution"->'organizationAndTeamData'->>'teamId' = :teamId::text)`,
+                    { teamId: 'team' },
+                ],
+                [
+                    'automation_execution.repositoryId = :repositoryId',
+                    { repositoryId: 'repo' },
+                ],
+                [
+                    `"automation_execution"."dataExecution"->>'userEmail' = :userEmail`,
+                    { userEmail: 'user@example.com' },
+                ],
+                [
+                    'automation_execution.createdAt >= :since',
+                    { since: new Date(0) },
+                ],
+            ]);
+            expect(queryBuilder.select.mock.calls).toEqual([
+                [
+                    [
+                        'automation_execution.uuid',
+                        'automation_execution.createdAt',
+                        'automation_execution.updatedAt',
+                        'automation_execution.status',
+                        'automation_execution.errorMessage',
+                        'automation_execution.origin',
+                        'automation_execution.repositoryId',
+                        'automation_execution.dataExecution',
+                        'teamAutomation.uuid',
+                        'team.uuid',
+                        'team.name',
+                    ],
+                ],
+                ...(counts ? [['COUNT(*)', 'cnt']] : []),
+            ]);
+            expect(clone).toHaveBeenCalledTimes(1);
+            expect(
+                queryBuilder.andWhere.mock.invocationCallOrder.at(-1),
+            ).toBeLessThan(clone.mock.invocationCallOrder[0]);
+            expect(page.orderBy.mock.calls).toEqual([
+                ['automation_execution.createdAt', 'DESC'],
+            ]);
+            expect(page.addOrderBy.mock.calls).toEqual([
+                ['automation_execution.uuid', 'ASC'],
+            ]);
+            expect(page.offset.mock.calls).toEqual([[skip]]);
+            expect(page.limit.mock.calls).toEqual([[2]]);
+            expect(page.getMany).toHaveBeenCalledTimes(1);
+        },
+    );
 });
