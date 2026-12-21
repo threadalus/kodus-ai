@@ -136,7 +136,7 @@ function cannedBodyFor(url: string, text: string): unknown {
  *  stores none. A shell that sets one, such as a local proxy's
  *  `ANTHROPIC_BASE_URL`, would otherwise redirect every default-endpoint case,
  *  so they are cleared for the duration of each capture. */
-export const AMBIENT_ENDPOINT_ENV = [
+const AMBIENT_ENDPOINT_ENV = [
     'ANTHROPIC_BASE_URL',
     'OPENAI_BASE_URL',
     'AWS_ENDPOINT_URL',

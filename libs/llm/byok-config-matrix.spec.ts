@@ -52,7 +52,6 @@ jest.mock('@libs/common/utils/crypto', () => ({
 import PROD_SHAPES from './testing/__fixtures__/byok-prod-shapes.json';
 import { describeBaseUrlProblem } from './base-url-hygiene';
 import {
-    AMBIENT_ENDPOINT_ENV,
     captureByokWire,
     resolveProviderOptions,
 } from './testing/byok-wire';
@@ -921,12 +920,21 @@ describe('BYOK config matrix — config in, wire out', () => {
 });
 
 describe('BYOK wire harness — ambient endpoint env', () => {
+    // Spelled out, not read from AMBIENT_ENDPOINT_ENV, so dropping a var there fails here.
+    const AMBIENT = [
+        'ANTHROPIC_BASE_URL',
+        'OPENAI_BASE_URL',
+        'AWS_ENDPOINT_URL',
+        'API_FIREWORKS_BASE_URL',
+    ];
+    const PLATFORM_KEY = 'API_KODUS_PROVIDER_FIREWORKS_API_KEY';
     const previous = Object.fromEntries(
-        AMBIENT_ENDPOINT_ENV.map((name) => [name, process.env[name]]),
+        [...AMBIENT, PLATFORM_KEY].map((name) => [name, process.env[name]]),
     );
     beforeEach(() => {
-        for (const name of AMBIENT_ENDPOINT_ENV)
+        for (const name of AMBIENT)
             process.env[name] = 'https://ambient.invalid/v1';
+        process.env[PLATFORM_KEY] ??= 'k';
     });
     afterEach(() => {
         for (const [name, value] of Object.entries(previous)) {
@@ -946,11 +954,26 @@ describe('BYOK wire harness — ambient endpoint env', () => {
             model: 'gpt-5.4',
             apiKey: 'k',
         } as NormalizedModel);
+        const bedrock = await captureByokWire({
+            provider: 'amazon_bedrock',
+            awsRegion: 'us-east-1',
+            model: 'anthropic.claude-opus-4-8',
+            apiKey: 'k',
+        } as NormalizedModel);
+        const kodus = await captureByokWire({
+            provider: 'kodus',
+            model: 'fireworks/accounts/fireworks/models/deepseek-v4p1-flash',
+        } as NormalizedModel);
         expect(anthropic.url).toBe('https://api.anthropic.com/v1/messages');
         expect(openai.url).toBe('https://api.openai.com/v1/responses');
-        expect(process.env.ANTHROPIC_BASE_URL).toBe(
-            'https://ambient.invalid/v1',
+        expect(bedrock.url).toMatch(
+            /^https:\/\/bedrock-runtime\.us-east-1\.amazonaws\.com\//,
         );
+        expect(kodus.url).toMatch(
+            /^https:\/\/api\.fireworks\.ai\/inference\/v1\//,
+        );
+        for (const name of AMBIENT)
+            expect(process.env[name]).toBe('https://ambient.invalid/v1');
     });
 
     it('a stored baseURL still reaches the wire', async () => {
