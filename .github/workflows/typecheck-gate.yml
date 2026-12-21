@@ -11,6 +11,7 @@ on:
         paths:
             - "libs/**"
             - "scripts/typecheck-libs-gate.sh"
+            - "scripts/typecheck-libs-gate.test.mjs"
             - ".github/workflows/typecheck-gate.yml"
             - "tsconfig*.json"
 
@@ -42,6 +43,9 @@ jobs:
 
             - name: Install dependencies
               run: pnpm install --frozen-lockfile
+
+            - name: Test the gate script
+              run: node --test scripts/typecheck-libs-gate.test.mjs
 
             - name: Fail on undeclared-name (TS2304) errors in libs/
               run: pnpm run typecheck:libs-gate
