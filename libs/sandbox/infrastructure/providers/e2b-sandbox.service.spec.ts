@@ -1277,7 +1277,7 @@ describe('syncE2BSandboxRepo', () => {
         expect(run.mock.calls[0][0]).toContain('git checkout -f FETCH_HEAD');
         const [command, opts] = run.mock.calls[0];
         expect(command).toBe(
-            `cd ${REPO_DIR} && git fetch --depth=1 'https://github.com/kodustech/kodus-ai' 'refs/pull/44/head' && git checkout -f FETCH_HEAD && git clean -fd`,
+            `cd ${REPO_DIR} && git fetch --depth=1 -- 'https://github.com/kodustech/kodus-ai' 'refs/pull/44/head' && git checkout -f FETCH_HEAD && git clean -fd`,
         );
         expect(
             execFileSync('git', ['config', '--get', 'core.hooksPath'], {
@@ -1327,7 +1327,7 @@ describe('syncE2BSandboxRepo', () => {
             });
 
             expect(run.mock.calls[0][0]).toBe(
-                `cd ${REPO_DIR} && git fetch --depth=2 'file://${git.remote}' 'refs/heads/main' && git checkout -f FETCH_HEAD && git clean -fd`,
+                `cd ${REPO_DIR} && git fetch --depth=2 -- 'file://${git.remote}' 'refs/heads/main' && git checkout -f FETCH_HEAD && git clean -fd`,
             );
             expect(() =>
                 git.git(repo, 'merge-base', '--is-ancestor', parent, 'HEAD'),
@@ -1359,7 +1359,7 @@ describe('syncE2BSandboxRepo', () => {
 
         const [command, opts] = run.mock.calls[0];
         expect(command).toBe(
-            `cd ${REPO_DIR} && git fetch --depth=1 'https://github.com/kodustech/kodus-ai' 'refs/pull/44/head' && git checkout -f FETCH_HEAD && git clean -fd`,
+            `cd ${REPO_DIR} && git fetch --depth=1 -- 'https://github.com/kodustech/kodus-ai' 'refs/pull/44/head' && git checkout -f FETCH_HEAD && git clean -fd`,
         );
         expect(opts.envs).toBeUndefined();
     });

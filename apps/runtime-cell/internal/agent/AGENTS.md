@@ -5,7 +5,7 @@ The cell agent: the application of the cell process ([architecture.md](../../../
 ## Owns
 - The hub session: `session.go` `Agent.Run`, `session` (hello, version choice, housekeeping, heartbeat); a hello refused for the cell's version (`cell_too_new`, `cell_too_old`, an older hub's `unsupported_version`: `asVersionRefusal`) is logged `hub.refused_version` at error and retried only after `RunConfig.RefusedBackoff` (5 min); after an accepted hello, `recordHubProtocol` writes the chosen version and the ack's `cellProtocols` to `Config.HubProtocolState` (`internal/hubprotocol`) for `cell update`, and the hello names `cellProtocols` only when that path is set; `handle.go` `Agent.Handle` (one frame to one handler, ack or nack at once).
 - A claim's life: `acquire.go` `acquire` (admission, ceiling per consumer `hardCeiling` (generated `protocol.ClaimHardCeilingMinutes`, fallback logged once by `ceilingOf`), `rejoin`), `prepare.go` `prepare` (the steps on one `preparation`: network, machines, code, upload, compose, egress, recipeSteps, observerSQL, running), `settle.go` `bringUp` (`claim.ready` or `claim.failed`), `release.go` `release`, `cleanup`, `ReapDeadClaims`; `pending_cleanup.go` (a release the driver could not confirm keeps its memory held, and each sweep tick destroys its lease again until that is clean, then lets the hold go: no hold outlives its machines).
-- Steps on a ready claim: `steps.go` `admitStep` (dedup by `stepId`, the claim's step limit), `runProbe`, `runExec`; `browser.go`, `browser_explore.go`; `snapshots.go` (memory snapshots, `machine.reset` to a round); `observer_sql.go`; `exercised.go` (`claim.exercised` through the `agent/coverage` part, and which claims' boots instrument their Node services: `collectsCoverage`, a Run's PR or base side only, on a driver with `Parts.Coverage`).
+- Steps on a ready claim: `steps.go` `admitStep` (dedup by `stepId`, the claim's step limit), `runProbe`, `runExec`; `browser.go`, `browser_explore.go`; `claim_source.go` (`claim.source`, the base checkout listed, read and searched through `agent/source`); `snapshots.go` (memory snapshots, `machine.reset` to a round); `observer_sql.go`; `exercised.go` (`claim.exercised` through the `agent/coverage` part, and which claims' boots instrument their Node services: `collectsCoverage`, a Run's PR or base side only, on a driver with `Parts.Coverage`).
 - Uploads into the checkout: `upload.go` (`checkUpload` before admission: paths out of the checkout, in `.git` or over the cell's `.kodus*`/`.kody*` files, grants that are not plain http(s), modes past 0777; `runUpload` GETs every file's read grant over `EvidenceHTTP`, at most `MaxUploadFileBytes` 4 MiB a file and `MaxUploadBytes` 16 MiB a step, digest-checked when `sha256` is set, then writes each through `Transport.Exec` as base64 env chunks into a staging file renamed over the path; `uploadCanon` leaves the grant URL out). No error, log or result names a grant.
 - What a prepare failure says: `blocker.go` `blockerErr` (kind and stable signature), `bundle.go` `collectBundle` (a setup's failure bundle, 1 MiB) and `deniedEgressBundle` (any other claim's: its denied egress only), `hold.go` `startHold` (a failed clean setup kept until its ceiling).
 - Egress: `egress_policy.go` `EgressRules.ClaimPolicy`, `PolicySpec`, `InspectRulesFor`; `egress_sync.go` (store and push the hub's allowlist); `recipe_requirements.go` `CheckRecipeEgress`.
@@ -31,6 +31,8 @@ The cell agent: the application of the cell process ([architecture.md](../../../
 - A driver with isolation `none` runs only with `DevAllowInsecureIsolation` (`Config.complete`, ADR-027). Never weaken it.
 - Nothing from the observer chooses a result's step, executor or image (`steps.go`); `exec.cwd` stays inside the workspace (`handle.go`).
 - A capability is a `Config.Parts` field, never found by type assertion.
+- Whether a probe carries a credential of the environment is `probeCarriesCredential` (`login_session.go`), read from its role and from the held values it is filled with, never from the role alone; `mayRotate` is every signed-in probe, whose answer is read for new session values before it leaves. A new way to sign a request in goes into both.
+- A driver masks a boot failure's text with `UpRequest.Redact` before it cuts a line (`compose_boot.go`): the pass in `deliver` cannot find part of a value.
 
 ## Where new code goes
 - A new stage of a claim: a step of `prepare.go` in its place in the list. A new hub frame: a case in `handle.go` and a handler file. A new concern with state: a new package under `agent/`, held as a field.
@@ -42,7 +44,7 @@ The cell agent: the application of the cell process ([architecture.md](../../../
 
 ## Module map
 
-Files (53, tests apart): `acquire.go`, `agent.go`, `alerts.go`, `blocker.go`, `browser.go`, `browser_explore.go`, `bundle.go`, `canaries.go`, `compose_boot.go`, `config.go`, `data_reset.go`, `disk_watch.go`, `egress_policy.go`, `egress_sync.go`, `environment_bindings.go`, `evidence_claim.go`, `exercised.go`, `handle.go`, `hold.go`, `host_seal.go`, `image_policy.go`, `image_store.go`, `layer_build.go`, `linksource.go`, `manifest.go`, `memory.go`, `metrics.go`, `observer_sql.go`, `org_purge.go`, `org_secrets.go`, `pending_cleanup.go`, `pool_claims.go`, `prepare.go`, `preview.go`, `progress.go`, `recipe_fakes.go`, `recipe_requirements.go`, `redaction.go`, `release.go`, `run_identity.go`, … and 13 more
+Files (56, tests apart): `acquire.go`, `agent.go`, `alerts.go`, `blocker.go`, `browser.go`, `browser_explore.go`, `bundle.go`, `canaries.go`, `claim_source.go`, `compose_boot.go`, `config.go`, `data_reset.go`, `disk_watch.go`, `egress_policy.go`, `egress_sync.go`, `environment_bindings.go`, `evidence_claim.go`, `exercised.go`, `handle.go`, `held_values.go`, `hold.go`, `host_seal.go`, `image_policy.go`, `image_store.go`, `layer_build.go`, `linksource.go`, `login_session.go`, `manifest.go`, `memory.go`, `metrics.go`, `observer_sql.go`, `org_purge.go`, `org_secrets.go`, `pending_cleanup.go`, `pool_claims.go`, `prepare.go`, `preview.go`, `progress.go`, `recipe_fakes.go`, `recipe_requirements.go`, … and 16 more
 
 Imports these Runtime modules:
 
@@ -54,6 +56,7 @@ Imports these Runtime modules:
 - [`apps/runtime-cell/internal/agent/outbox`](outbox/AGENTS.md)
 - [`apps/runtime-cell/internal/agent/pool`](pool/AGENTS.md)
 - [`apps/runtime-cell/internal/agent/provenance`](provenance/AGENTS.md)
+- [`apps/runtime-cell/internal/agent/source`](source/AGENTS.md)
 - [`apps/runtime-cell/internal/browser`](../browser/AGENTS.md)
 - [`apps/runtime-cell/internal/buildprogress`](../buildprogress/AGENTS.md)
 - [`apps/runtime-cell/internal/clock`](../clock/AGENTS.md)
@@ -91,3 +94,10 @@ Imported by:
 - [`apps/runtime-cell/cmd/cell`](../../cmd/cell/AGENTS.md)
 
 <!-- module-map:end -->
+
+## Learned login (login_session.go)
+
+- `session.open` (feature `loginSessions`, only with the browser runner configured): the claim's login binding for the role gives the password (`resolveBinding`); the email is `RememberKnown`; both are in the redactor before any runner job exists. Placeholders are swapped here, never in the worker. The runner's `session.json` is read only by `browser.RunLogin`; it never reaches a step result, evidence or a log.
+- A session lives in `claims.Claim` (per role, with the target service it was opened on) and is dropped at release and at `machine.reset`. Its cookie values and Authorization are known redactions (label `session`).
+- An HTTP probe of a login role gets `Cookie`/`Authorization` in `bindProbe` only for the session's service (else `errLoginNotOpen`); its `Set-Cookie` answer values are blanked. A browser probe or exploration with a role starts from the storage state; explorations never swap placeholders (a placeholder in an exploration is refused: status blocked).
+- DB-effects evidence is skipped only for a probe that carries a credential (`probeCarriesCredential`).

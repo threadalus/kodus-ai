@@ -1,20 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { ModuleRef } from '@nestjs/core';
 import { LLM } from '@libs/llm/llm';
-import { LLM_TASK, type NormalizedModel } from '@libs/llm/byok-config';
-import { resolveTaskSlot } from '@libs/llm/resolve-task-model';
 import { InjectModel } from '@nestjs/mongoose';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { Model } from 'mongoose';
 import { DataSource } from 'typeorm';
 
-import { OrganizationParametersKey } from '@libs/core/domain/enums';
 import { environment } from '@libs/ee/configs/environment';
 import { ObservabilityService } from '@libs/core/log/observability.service';
-import {
-    ORGANIZATION_PARAMETERS_SERVICE_TOKEN,
-    type IOrganizationParametersService,
-} from '@libs/organization/domain/organizationParameters/contracts/organizationParameters.service.contract';
+import type { NormalizedModel } from '@libs/llm/byok-config';
 import { PullRequestsModel } from '@libs/platformData/infrastructure/adapters/repositories/schemas/pullRequests.model';
 
 import { ANALYTICS_DATA_SOURCE } from '../schema.constant';
@@ -34,7 +27,16 @@ interface ClassifierRunOptions {
     batchSize?: number;
     /** Scope a run to one org (manual/debug). Default: all orgs. */
     organizationId?: string;
+    /**
+     * The org's BYOK model for a batch. Set on self-hosted only; absent, or
+     * resolving to undefined, the batch runs on the env/managed default.
+     */
+    resolveModel?: ClassifierModelResolver;
 }
+
+export type ClassifierModelResolver = (
+    organizationId: string,
+) => Promise<NormalizedModel | undefined>;
 
 interface ClassifierRunResult {
     scanned: number;
@@ -80,8 +82,7 @@ export class PullRequestClassifierService {
         private readonly ds: DataSource,
         @InjectModel(PullRequestsModel.name)
         private readonly pullRequestsModel: Model<PullRequestsModel>,
-        private readonly observabilityService: ObservabilityService,
-        private readonly moduleRef?: ModuleRef,
+        _observabilityService: ObservabilityService,
     ) {}
 
     async run(
@@ -145,7 +146,7 @@ export class PullRequestClassifierService {
             try {
                 const results = await this.classifyBatch(
                     batch,
-                    await this.resolveOrgSlot(batch[0].organizationId),
+                    options.resolveModel,
                 );
                 const written = await this.writeClassifications(batch, results);
                 classified += written;
@@ -227,44 +228,20 @@ export class PullRequestClassifierService {
         return out;
     }
 
-    /**
-     * The org's BYOK model for this task, or undefined for the server default.
-     * Self-hosted only: on cloud this background job stays on the managed
-     * default rather than billing each org's own keys or credits.
-     * Looked up through the app context because the backfill scripts load this
-     * module without the organization module.
-     */
-    private async resolveOrgSlot(
-        organizationId: string,
-    ): Promise<NormalizedModel | undefined> {
-        if (environment.API_CLOUD_MODE) return undefined;
-        let params: IOrganizationParametersService | undefined;
-        try {
-            params = this.moduleRef?.get<IOrganizationParametersService>(
-                ORGANIZATION_PARAMETERS_SERVICE_TOKEN,
-                { strict: false },
-            );
-        } catch {
-            return undefined;
-        }
-        if (!params) return undefined;
-        const stored = await params.findByKey(
-            OrganizationParametersKey.BYOK_CONFIG,
-            { organizationId },
-        );
-        return resolveTaskSlot(stored?.configValue, LLM_TASK.prSummary).slot;
-    }
-
     private async classifyBatch(
         batch: Required<PendingRow>[],
-        byokConfig?: NormalizedModel,
+        resolveModel?: ClassifierModelResolver,
     ): Promise<Map<string, PRType>> {
         const payload = batch.map((row) => ({
             pullRequestId: row.id,
             title: row.title,
         }));
 
-        // Runs on the org's BYOK model when it has one, else the server default.
+        // Cloud: no resolver, a batch mixes orgs, and the call runs on the
+        // managed key. Self-hosted has a single org, so the batch runs on that
+        // org's BYOK model, or on the env model when it has none.
+        const byokConfig = await this.resolveBatchModel(batch, resolveModel);
+
         const result = await LLM.run({
             schema: classificationBatchSchema,
             system: prompt_ClassifyPRTypesSystem,
@@ -288,6 +265,33 @@ export class PullRequestClassifierService {
             }
         }
         return map;
+    }
+
+    private async resolveBatchModel(
+        batch: Required<PendingRow>[],
+        resolveModel?: ClassifierModelResolver,
+    ): Promise<NormalizedModel | undefined> {
+        if (!resolveModel) return undefined;
+        const organizationId = batch[0]?.organizationId;
+        // One org's key never classifies another org's titles.
+        if (
+            !organizationId ||
+            batch.some((row) => row.organizationId !== organizationId)
+        ) {
+            return undefined;
+        }
+        try {
+            return await resolveModel(organizationId);
+        } catch (err) {
+            // Only the error class: a BYOK read can fail with key material in
+            // the message.
+            this.logger.warn(
+                `classifier could not read the BYOK model for org ${organizationId}; using the env model (${
+                    err instanceof Error ? err.name : typeof err
+                })`,
+            );
+            return undefined;
+        }
     }
 
     private async writeClassifications(

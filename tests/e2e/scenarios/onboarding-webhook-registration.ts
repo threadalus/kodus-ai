@@ -1,4 +1,26 @@
-import type { RunContext, Scenario, WebhookInfo } from "../lib/types.js";
+import type {
+    Provider,
+    RunContext,
+    Scenario,
+    WebhookInfo,
+} from "../lib/types.js";
+
+// Kodus stores why a provider refused a webhook in its database only, and the
+// VM dies with it. Creating the same hook directly gets the provider's answer
+// into the run log. Returns undefined when the provider accepts the URL.
+export async function webhookRefusal(
+    provider: Pick<Provider, "createWebhook" | "deleteWebhook">,
+    url: string,
+): Promise<string | undefined> {
+    let hook: { id: string };
+    try {
+        hook = await provider.createWebhook(url);
+    } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+    }
+    await provider.deleteWebhook(hook.id);
+    return undefined;
+}
 
 // Validates the core onboarding wiring: after Kodus completes the
 // auth-integration + repositories + finish-onboarding flow for a given
@@ -84,12 +106,24 @@ export const onboardingWebhookRegistration: Scenario = {
 
         const after = await ctx.provider.listWebhooks();
         const kodusHooks = after.filter(matchesKodus);
+        let probeNote = "";
+
+        const tunnelUrl = ctx.target.tunnelUrl;
+        if (kodusHooks.length === 0 && tunnelUrl) {
+            const refusal = await webhookRefusal(
+                ctx.provider,
+                `${tunnelUrl}${expectedPath}`,
+            );
+            probeNote = refusal
+                ? ` Creating the same webhook directly was refused too: ${refusal}`
+                : " Creating the same webhook directly worked, so the provider accepts the URL.";
+        }
 
         ctx.assert(
             kodusHooks.length > 0,
             `Kodus did not register a webhook on ${ctx.provider.name} after onboarding. ` +
                 `Expected ≥1 hook with URL containing '${expectedPath}', found ${after.length} hooks total, ` +
-                `${kodusHooks.length} matching. URLs: ${JSON.stringify(after.map((h) => h.url))}`,
+                `${kodusHooks.length} matching. URLs: ${JSON.stringify(after.map((h) => h.url))}.${probeNote}`,
         );
 
         const active = kodusHooks.filter((h) => h.active);

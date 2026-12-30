@@ -213,17 +213,17 @@ file. A cell that does not name `authoredFilesFill` is sent the recipe without t
 Whoever wrote it, the worker runs the same checks before booting: parse, reserved resources, and that every
 `services.needs` is a repository of the environment (`environment-setup.service.ts:381-400`). The cell checks again.
 
-**Notes for the planner.** The recipe says how the app boots, not how it is reached once it does. The planner's input
-carries only each service and port, so a repository whose services answer under a prefix (a Firebase function under
-`/<project>/<region>/<function>/...`) or behind a login the seed creates writes it in `.kodus/runtime-notes.md`: plain
-text, at most 3,000 characters in a prompt (`libs/runtime/planner/environment-notes.ts`). The planner reads it from
-the repository at the Run's base commit through the `RepoReader` it already has, so a PR cannot rewrite what it is
-tested with, and no recipe field, protocol message or Go change carries it. It reaches every planner round as data
-under the same redaction as any file the model reads (secret-named values masked). It is not a build file: `kodus env
-recipe submit` leaves it out of the files it sends (`apps/cli/src/features/env-recipe/recipe-files.ts`), and the
-developer's guide (`recipe-authoring-guide.ts`) and the `kodus-runtime-setup` skill tell a coding agent to write it. A
-recipe already carries free text in `notes` (at most 1,000 characters, the author's own account of what it did); that
-field is the author's output, never an input of the planner.
+**Notes for the planner.** The recipe says how the app boots, not how it is reached once it does: the path prefix its
+services answer under (a Firebase function under `/<project>/<region>/<function>/...`), the login and the data the seed
+creates, how a stand-in of an outside service is told what to answer. That goes in the recipe's top-level `notes` (plain
+text, at most 3,000 characters, `RECIPE_NOTES_MAX_CHARS`): the worker hands it to the live planner
+(`LivePlanner.recipeNotes`) and the cell ignores it, but a cell older than the field refuses the recipe, so the cells are
+updated first. A recipe without it may keep the notes in `.kodus/runtime-notes.md`, read at the Run's base commit
+(`libs/runtime/planner/environment-notes.ts`); a recipe kept in Kodus, or one of several environments of a repository,
+has only the field. Either way it reaches every planner round as data, under the same redaction as any file the model
+reads, and a PR cannot rewrite what it is tested with. The file is not a build file: `kodus env recipe submit` leaves it
+out (`apps/cli/src/features/env-recipe/recipe-files.ts`). The recipe author's own `notes` output (its account of what it
+did, at most 1,000 characters) is something else, never an input of the planner.
 
 ### Kody's author
 
@@ -264,7 +264,7 @@ product with the org's BYOK key, which never reaches the worker.
   waits 11 minutes, on a dispatcher whose headers timeout matches (`http-recipe-author.ts:15-16`, `:75-83`).
 - **Budget:** the run's tokens are reserved before it starts, under the setup's scope (`recipe-author.use-case.ts:264-272`);
   with less than 20k left it does not start (`:63`). The per-setup LLM budget is 1.6M tokens, four runs of 400k:
-  the first recipe and the three repairs at the 400k cap (`libs/runtime/api/infrastructure/runtime-api.config.ts:83`).
+  the first recipe and the three repairs at the 400k cap (`libs/runtime/api/infrastructure/runtime-api.config.ts:84`).
 
 ## 4. The boot on the cell
 
@@ -352,8 +352,8 @@ product with the org's BYOK key, which never reaches the worker.
 - **Data-only reset:** `data.reset: data-only` (optional `data.services: [db, cache]`) keeps the app running between
   rounds: after the first migrated and seeded boot the cell copies the data services' volumes, and each reset stops
   only those, restores the copy, starts them and checks the app, restarting it only when it lost them. Any failure
-  falls back to restarting the app, then to `recreate`. It suits an app whose round state lives only in its
-  database; see [persistent-state.md](persistent-state.md) section 11.
+  falls back to restarting the app, then to `recreate`. Its named volumes are baked, as `snapshot`'s are, unless it has a `data.seed`. It suits an
+  app whose round state lives only in its database; see [persistent-state.md](persistent-state.md) section 11.
 
 ## 5. The ready check
 

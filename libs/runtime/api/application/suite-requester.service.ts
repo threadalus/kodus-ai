@@ -63,7 +63,7 @@ export class RuntimeSuiteRequester {
     constructor(
         @Inject(RUNTIME_PRODUCT_ENVIRONMENT_STORE) private readonly environments: Pick<ProductEnvironmentStore, 'get'> & Partial<Pick<ProductEnvironmentStore, 'listByRepository'>>,
         @Inject(RUNTIME_GIT_PORT) private readonly git: Pick<RuntimeGitPort, 'getPullRequestHead' | 'getPullRequestDiff' | 'readFileAtCommit' | 'compareWithMain' | 'listFileSizesAtCommit' | 'readFilesAtCommit'>,
-        @Inject(RUNTIME_REPO_TOKEN_ISSUER) private readonly repoTokens: RuntimeRepoTokenIssuer,
+        @Inject(RUNTIME_REPO_TOKEN_ISSUER) repoTokens: RuntimeRepoTokenIssuer,
         @Inject(OUTBOX_MESSAGE_REPOSITORY_TOKEN) private readonly outbox: Pick<IOutboxMessageRepository, 'create'>,
         @Inject(RUNTIME_CLOCK) private readonly now: Clock,
         @Inject(RUNTIME_API_CONFIG) private readonly config: RuntimeApiConfig,
@@ -164,14 +164,15 @@ export class RuntimeSuiteRequester {
         // A diff the product had to cut says nothing of the files it left out: unknown, so the whole suite runs.
         const { changedFiles, removedFiles } = this.inputs.changesOf(diff);
 
-        // The true merge base and how far main is past it (the compare API); the PR's own base and no count when the platform cannot say.
-        const standing = await this.inputs.standingOf({ ...orgTeam, ...repo }, mainSha, mergeSha ?? head.headSha);
-
-        // One token per claim: the spec listing, each shard, the fresh host and the main host.
-        const tokens = await this.inputs.tokensFor({ ...orgTeam, ...repo }, Math.min(suite.shards, bench?.maxShards ?? suite.shards), suiteRunId, { commits: [mainSha, head.headSha, ...(mergeSha ? [mergeSha] : [])], setup });
-        const { mainSpecs } = await this.inputs.mainSpecsOf({ ...orgTeam, ...repo }, mainSha, suite);
-        // The recipe's PR selection, read at the PR head; absent, the worker selects as usual.
-        const { prSelection } = await this.inputs.prSelectionOf({ ...orgTeam, ...repo }, mergeSha ?? head.headSha, suite, changedFiles);
+        // Reads that do not wait for each other: the true merge base and how far main is past it (the compare API; the PR's own base and no
+        // count when the platform cannot say), one token per claim (the spec listing, each shard, the fresh host and the main hosts),
+        // main's spec files, and the recipe's PR selection read at the PR head (absent, the worker selects as usual).
+        const [standing, tokens, { mainSpecs }, { prSelection }] = await Promise.all([
+            this.inputs.standingOf({ ...orgTeam, ...repo }, mainSha, mergeSha ?? head.headSha),
+            this.inputs.tokensFor({ ...orgTeam, ...repo }, Math.min(suite.shards, bench?.maxShards ?? suite.shards), suiteRunId, { commits: [mainSha, head.headSha, ...(mergeSha ? [mergeSha] : [])], setup }),
+            this.inputs.mainSpecsOf({ ...orgTeam, ...repo }, mainSha, suite),
+            this.inputs.prSelectionOf({ ...orgTeam, ...repo }, mergeSha ?? head.headSha, suite, changedFiles),
+        ]);
 
         const target: RunTarget = {
             runId: suiteRunId,

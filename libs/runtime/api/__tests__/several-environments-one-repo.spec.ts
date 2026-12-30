@@ -5,7 +5,8 @@ import { suiteCheckNameOf } from '@libs/runtime-publish/domain/render-suite-chec
 import { InMemoryRunTargetStore } from '@libs/runtime-publish/testing';
 
 import { RuntimeEnvironmentMembers } from '../application/environment-members.service';
-import { RuntimeRunRequestBuilder } from '../application/run-request-builder.service';
+import { RuntimeOtherEnvironmentsFiles } from '../application/other-environments-files.service';
+import { BaseEnvironmentChangedException, RuntimeRunRequestBuilder } from '../application/run-request-builder.service';
 import { RuntimeRunEnqueuer } from '../application/runtime-run-enqueuer.service';
 import { RuntimePullRequestTriggerUseCase } from '../application/use-cases/pull-request-trigger.use-case';
 import { deterministicUuid } from '../domain/deterministic-id';
@@ -94,6 +95,7 @@ async function world(files: Array<{ path: string; patch?: string }>, envs?: Prod
         readFileAtCommit: jest.fn(async () => null),
         userCanWrite: async () => true,
         isOrganizationMember: async () => true,
+        isCommandByIdentity: async () => true,
         resolveGitIdentity: async () => null,
     };
     const outbox = new FakeOutbox();
@@ -101,7 +103,12 @@ async function world(files: Array<{ path: string; patch?: string }>, envs?: Prod
     const enqueuer = new RuntimeRunEnqueuer(targets, outbox as any, { findTypeIntegration: async () => PlatformType.GITHUB }, environments);
     const tokens = { issue: jest.fn(async () => 'ghs_token') };
     const images = { get: async (_org: string, id: string) => ({ environmentId: id, organizationId: ORG, teamId: TEAM, repositoryId: REPO, imageId: `img-${id}`, expose: [] }) };
-    const builder = new RuntimeRunRequestBuilder(git as unknown as RuntimeGitPort, tokens, images, config({ runTokenSecret: SECRET }), clock, members);
+    const setups = {
+        get: jest.fn(async (_org: string, id: string) => ({ state: settingUp.includes(id) ? 'setting_up' : 'active', organizationId: ORG }) as any),
+        statuses: jest.fn(async (_org: string, ids: readonly string[]) => ids.map((environmentId) => ({ environmentId, state: settingUp.includes(environmentId) ? 'setting_up' : 'active' }) as any)),
+    };
+    const others = new RuntimeOtherEnvironmentsFiles(environments, setups);
+    const builder = new RuntimeRunRequestBuilder(git as unknown as RuntimeGitPort, tokens, images, config({ runTokenSecret: SECRET }), clock, members, undefined, undefined, undefined, undefined, undefined, undefined, others);
     const pool = { onPullRequest: jest.fn(async () => undefined) };
     const replies = { answer: jest.fn(async (_r: { reason: string }) => ({ outcome: 'silent' as const })) };
     const useCase = new RuntimePullRequestTriggerUseCase(
@@ -111,7 +118,7 @@ async function world(files: Array<{ path: string; patch?: string }>, envs?: Prod
         git as unknown as RuntimeGitPort,
         builder,
         enqueuer,
-        { get: async (_org: string, id: string) => ({ state: settingUp.includes(id) ? 'setting_up' : 'active', organizationId: ORG }) as any },
+        setups,
         pool,
         members,
         replies,
@@ -119,12 +126,9 @@ async function world(files: Array<{ path: string; patch?: string }>, envs?: Prod
     );
     const strip = ({ workflowType: _t, ...rest }: any) => rest;
 
-    const requested = () =>
-        outbox.rows
-            .filter((r) => r.payload.event_name === 'runtime.run.requested')
-            .map((r) => RuntimeRunRequestedSchema.parse(strip(r.payload.payload)))
-            .map((r) => r.environment.environmentId);
-    return { useCase, requested, targets, git, pool, replies };
+    const requests = () => outbox.rows.filter((r) => r.payload.event_name === 'runtime.run.requested').map((r) => RuntimeRunRequestedSchema.parse(strip(r.payload.payload)));
+    const requested = () => requests().map((r) => r.environment.environmentId);
+    return { useCase, requests, requested, setups, targets, git, pool, replies, builder };
 }
 
 const event = (patch: Partial<RuntimePullRequestObserved> = {}): RuntimePullRequestObserved => ({
@@ -143,6 +147,32 @@ const event = (patch: Partial<RuntimePullRequestObserved> = {}): RuntimePullRequ
 const comment = (patch: Partial<RuntimePullRequestObserved> = {}) => event({ event: 'comment', commentId: 'c-1', commenter: { id: 'u-1', login: 'dev' }, ...patch });
 
 describe('several environments of one repository', () => {
+    describe("an automatic event where one environment's compose files moved on the base", () => {
+        /** A PR in the legacy and mobile scopes; the mobile environment's base moved its compose file (legacy is listed first). */
+        const pushed = async (settingUp: string[]) => {
+            const w = await world([{ path: 'legacy/app/a.ts' }, { path: 'apps/mobile/b.tsx' }], undefined, settingUp);
+            const build = w.builder.build.bind(w.builder);
+            jest.spyOn(w.builder, 'build').mockImplementation(async (input) => {
+                if (input.env.environmentId === 'env-mobile') throw new BaseEnvironmentChangedException('.kodus/runtime/compose.yml');
+                return build(input);
+            });
+            await w.useCase.execute(event({ event: 'synchronize' }));
+            return w;
+        };
+
+        it('is answered when no environment ran, even when another one skipped first for its own reason', async () => {
+            const w = await pushed(['env-legacy']);
+            expect(w.requested()).toEqual([]);
+            expect(w.replies.answer.mock.calls.map(([r]) => r)).toEqual([{ organizationId: 'org-a', teamId: 'team-a', repositoryId: 'repo-1', prNumber: 7, headSha: 'a'.repeat(40), reason: 'base_environment_changed', oncePerPullRequest: true, changedFile: '.kodus/runtime/compose.yml' }]);
+        });
+
+        it('is not answered when another environment ran: the PR has its Proof, and "did not run" would be wrong', async () => {
+            const w = await pushed([]);
+            expect(w.requested()).toEqual(['env-legacy']);
+            expect(w.replies.answer).not.toHaveBeenCalled();
+        });
+    });
+
     it('a PR runs only the environments whose scope it touches, each with its own Run id', async () => {
         const w = await world([{ path: 'legacy/app/dashboard/src/orders.vue' }]);
         expect(await w.useCase.execute(event())).toMatchObject({
@@ -162,6 +192,42 @@ describe('several environments of one repository', () => {
         const w = await world([{ path: 'legacy/app/a.ts' }, { path: 'apps/mobile/waiter/b.tsx' }]);
         await w.useCase.execute(event());
         expect(w.requested()).toEqual(['env-legacy', 'env-mobile']);
+    });
+
+    it('a Run is told which changed files another environment of the repository tests', async () => {
+        const w = await world([{ path: 'legacy/app/a.ts' }, { path: 'apps/mobile/waiter/b.tsx' }, { path: 'infra/deploy.ts' }]);
+        await w.useCase.execute(event());
+        expect(w.requests().map((r) => [r.environment.environmentId, r.environment.filesOfOtherEnvironments])).toEqual([
+            ['env-legacy', [{ path: 'apps/mobile/waiter/b.tsx', environment: 'Mobile apps' }]],
+            ['env-mobile', [{ path: 'legacy/app/a.ts', environment: 'legacy' }]],
+        ]);
+    });
+
+    it("the files of an environment still in setup stay the Run's own: nothing tests them yet", async () => {
+        const w = await world([{ path: 'legacy/app/a.ts' }, { path: 'apps/mobile/waiter/b.tsx' }], undefined, ['env-mobile']);
+        await w.useCase.execute(event());
+        expect(w.requests().map((r) => r.environment)).toEqual([expect.not.objectContaining({ filesOfOtherEnvironments: expect.anything() })]);
+    });
+
+    it.each([
+        ['of another team, whose switches may be off', { teamId: 'team-2' }],
+        ['with another rule for forks', { forkPullRequests: 'skip' as const }],
+    ])("the files of an environment %s stay the Run's own", async (_what, patch) => {
+        const w = await world(
+            [{ path: 'legacy/app/a.ts' }, { path: 'apps/mobile/waiter/b.tsx' }],
+            [env('env-legacy', 'legacy', { paths: ['legacy/app/**'] }), { ...env('env-mobile', 'Mobile apps', { paths: ['apps/mobile/**'] }), ...patch }],
+        );
+        const built = await w.builder.build({ env: { environmentId: 'env-legacy', organizationId: ORG, teamId: TEAM, repositoryId: REPO, repositoryName: 'acme/shop' }, prNumber: 7, head: { headSha: SHA, baseSha: BASE_SHA, fork: false }, trigger: 'comment' });
+        expect(built.environment.filesOfOtherEnvironments).toBeUndefined();
+    });
+
+    it("a setup that cannot be read leaves every file the Run's own, and the Run still goes", async () => {
+        const w = await world([{ path: 'legacy/app/a.ts' }, { path: 'apps/mobile/waiter/b.tsx' }]);
+        const env = (await w.builder.build({ env: { environmentId: 'env-legacy', organizationId: ORG, teamId: TEAM, repositoryId: REPO, repositoryName: 'acme/shop' }, prNumber: 7, head: { headSha: SHA, baseSha: BASE_SHA, fork: false }, trigger: 'comment' })).environment;
+        expect(env.filesOfOtherEnvironments).toHaveLength(1);
+        w.setups.statuses.mockRejectedValue(new Error('the reader is down'));
+        const again = await w.builder.build({ env: { environmentId: 'env-legacy', organizationId: ORG, teamId: TEAM, repositoryId: REPO, repositoryName: 'acme/shop' }, prNumber: 7, head: { headSha: SHA, baseSha: BASE_SHA, fork: false }, trigger: 'comment' });
+        expect(again.environment.filesOfOtherEnvironments).toBeUndefined();
     });
 
     it('one product in two shapes: a changed line reading the mode also runs the self-hosted environment', async () => {

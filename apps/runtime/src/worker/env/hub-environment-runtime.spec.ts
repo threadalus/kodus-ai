@@ -511,6 +511,16 @@ describe('acquire on a host of its own', () => {
         expect((await run(shard, { boundKey: 'suite:org-a/sr-1/2', maxClaimSize: null })).size).toEqual(medium);
     });
 
+    it("a preview, on the host bound to its start, asks everything the host grants, and its placement never reaches the hub", async () => {
+        const preview = { consumer: 'preview', previewStart: { previewId: 'prv_aaaaaaaaaaaaaaaaaaaaaaaaaa', start: 1 }, idempotencyKey: 'preview:prv_aaaaaaaaaaaaaaaaaaaaaaaaaa:1', ref: { side: 'pr', sha: 'a'.repeat(40) } };
+        const own = await run(preview, { boundKey: 'run:org-a/prv_aaaaaaaaaaaaaaaaaaaaaaaaaa.1', maxClaimSize: max });
+        expect(own.size).toEqual(max);
+        expect(own).not.toHaveProperty('previewStart');
+        // Another start's host, or a shared cell: the asked size.
+        expect((await run(preview, { boundKey: 'run:org-a/prv_aaaaaaaaaaaaaaaaaaaaaaaaaa.2', maxClaimSize: max })).size).toEqual(medium);
+        expect((await run(preview, { boundKey: null, maxClaimSize: max })).size).toEqual(medium);
+    });
+
     it("an environment's own setup and a template build's setup, on the host bound to them, ask the VM's grant", async () => {
         const large = { memoryMb: 32_768, cpus: 4 };
         const vm = { memoryMb: 29_729, cpus: 4 };
@@ -737,6 +747,22 @@ describe("a Run side's round snapshot through the hub", () => {
     it("passes the hub's own answer through: a cell without snapshots is snapshot_unavailable", async () => {
         const env = runtime(client(async () => ({ status: 200, text: JSON.stringify({ code: 'snapshot_unavailable', cause: 'no_feature' }) })));
         expect(await env.snapshotRound('claim-1', '6f1c2d3e-4b5a-5c6d-8e7f-001122334455')).toEqual({ code: 'snapshot_unavailable', cause: 'no_feature' });
+    });
+});
+
+describe("the base claim's source through the hub", () => {
+    const request = { op: 'grep' as const, text: 'createOrder' };
+    const result = { paths: ['src/orders.ts'], scanned: 3 };
+    it("asks the claim's replica; a cell without claimSource, a refusal or an answer out of contract is undefined", async () => {
+        const calls: Call[] = [];
+        const env = runtime(client(async (url, headers, body) => {
+            await recording(calls)(url, headers, body);
+            return { status: 200, text: JSON.stringify({ source: result }) };
+        }));
+        expect(await env.source('claim-1', 's1', request)).toEqual(result);
+        expect(calls[0]).toMatchObject({ url: 'https://hub-1/internal/claims/claim-1/source', body: { organizationId: 'org-a', runId: 'run-1', stepId: 's1', source: request } });
+        for (const answer of [{ status: 200, text: '{"source":null}' }, { status: 200, text: '{"source":{"paths":[""]}}' }, { status: 409, text: JSON.stringify({ code: 'refused', message: 'no' }) }])
+            expect(await runtime(client(async () => answer)).source('claim-1', 's2', request)).toBeUndefined();
     });
 });
 

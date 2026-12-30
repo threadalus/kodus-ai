@@ -30,7 +30,7 @@ AI-powered code review platform. pnpm monorepo of NestJS and Next.js apps under 
 
 ## Getting Started
 
-- Node.js 24.23.0 required (`.nvmrc` at root). Run `nvm use` if you get version errors
+- Node.js 24.24.0 required (`.nvmrc` at root). Run `nvm use` if you get version errors
 - `pnpm run setup` - First-time project setup
 
 ## Commands

@@ -34,6 +34,41 @@ const summaryOf = (
     );
 
 describe("runSummary", () => {
+    it("a Run with only changes to confirm says it tested everything and asks for no rerun", () => {
+        const run = partlyTestedRun({
+            uncovered: [],
+            uncoveredEntryPoints: [],
+            check: {
+                conclusion: "action_required",
+                title: "Tested · 1 change to confirm",
+            },
+        });
+        const summary = summaryOf(run);
+        expect(summary.headline).toMatch(/^Kody tested everything: confirm /);
+        expect(plainText(summary.todo!.text)).toBe(
+            "Confirm each change is the one you want: nothing needs to run again.",
+        );
+    });
+
+    it("names the environments that test the files this Run does not", () => {
+        const text = (files: Array<{ path: string; environment: string }>) =>
+            summaryOf(partlyTestedRun({ filesOfOtherEnvironments: files }))
+                .explanation.map(plainText)
+                .join(" ");
+        expect(text([{ path: "a.ts", environment: "owner" }])).toContain(
+            "1 changed file belongs to another environment, not tested here: owner.",
+        );
+        expect(
+            text([
+                { path: "a.ts", environment: "waiter" },
+                { path: "b.ts", environment: "owner" },
+                { path: "c.ts", environment: "owner" },
+            ]),
+        ).toContain(
+            "3 changed files belong to other environments, not tested here: owner and waiter.",
+        );
+    });
+
     it.each(["release/2026", undefined])(
         "names the environment recipe without inferring its source branch (%j)",
         (baseBranch) => {
@@ -832,12 +867,20 @@ describe("the verdict's one action", () => {
             expect(s.todo?.action).toEqual({ kind: "run_again" });
         });
         it("names the budget that stopped an errored Run, and offers Run again only where it helps", () => {
-            const of = (budgetCause: "run" | "pull_request" | "org_day") =>
+            const of = (budgetCause: "run" | "pull_request" | "org_day" | "fork_day") =>
                 summaryOf(partlyTestedRun({ state: "errored", budgetCause }));
             expect(of("run").todo?.action).toEqual({ kind: "run_again" });
             expect(of("pull_request").headline).toBe("This pull request used up its model budget");
             expect(of("pull_request").todo?.action).toBeUndefined();
-            expect(plainText(of("org_day").todo!.text)).toContain("00:00 UTC");
+            expect(plainText(of("org_day").todo!.text)).toBe("The budget resets at 00:00 UTC; Run again after that.");
+            expect(of("fork_day").headline).toBe("Pull requests from forks used up their model budget for the day");
+            expect(plainText(of("fork_day").todo!.text)).toBe("The budget resets at 00:00 UTC; Run again after that.");
+            // A cause a newer API sends and this page does not know: a neutral text, never a crash.
+            const unknown = summaryOf(partlyTestedRun({ state: "errored", budgetCause: "team_day" as never }));
+            expect(unknown.headline).toBe("Kody stopped this Run because a model budget was used up");
+            expect(unknown.todo?.action).toEqual({ kind: "run_again" });
+            // A name the record inherits (constructor) is unknown too.
+            expect(summaryOf(partlyTestedRun({ state: "errored", budgetCause: "constructor" as never })).headline).toBe("Kody stopped this Run because a model budget was used up");
         });
         it("names the cause of an errored Run, marks the Kodus-side ones, and keeps the old text without a cause", () => {
             const refused = summaryOf(partlyTestedRun({ state: "errored", errorCause: "planner_refused" }));

@@ -1,11 +1,12 @@
 import { SetupServicesSchema } from './service-attribution';
-import { ConfiguredRolesSchema, SuiteBindingsSchema } from '@libs/runtime/contracts/environment-bindings';
+import { ConfiguredLoginsSchema, ConfiguredRolesSchema, SuiteBindingsSchema } from '@libs/runtime/contracts/environment-bindings';
 import { z } from 'zod';
 
 import { WorkflowType } from '@libs/core/workflow/domain/enums/workflow-type.enum';
 
 import { ExternalVerificationSchema } from '@libs/runtime/contracts/external-findings';
 import { KeptChecksSchema } from '@libs/runtime/contracts/kept-check';
+import { FileOfOtherEnvironmentSchema } from '@libs/runtime/contracts/other-environments';
 import { AuthoredFilesSchema } from '@libs/runtime/contracts/authored-files';
 import {
     CHECK_CONCLUSIONS,
@@ -196,7 +197,7 @@ export const RuntimeRunRequestedSchema = z.strictObject({
          * the same way), without the fork's maintainer approval. Absent: not a bot, or an older producer.
          */
         authorIsBot: z.boolean().optional(),
-        /** Untrusted text, read as data by the intent classifier (§4) and the intent author (docs/runtime/intent-oracle.md). */
+        /** Untrusted text, read as data by the intent classifier (§4), the intent author (docs/runtime/intent-oracle.md) and the planner (run-plan.ts pullRequest). */
         title: z.string().max(1_024).optional(),
         description: z.string().max(65_536).optional(),
         /**
@@ -222,6 +223,12 @@ export const RuntimeRunRequestedSchema = z.strictObject({
         expose: z.array(ExposeSchema).max(32),
         /** The compose services the setup recorded with where their code lives (service-attribution.ts); absent on a setup that predates it. */
         services: SetupServicesSchema.optional(),
+        /**
+         * Changed files another environment of the repository tests (api/domain/environment-scope.ts filesOfOtherEnvironments):
+         * left without a probe they do not count as this Run's untested changes. Absent: every file is this environment's.
+         * Deploy the runtime-worker before the product sends it.
+         */
+        filesOfOtherEnvironments: z.array(FileOfOtherEnvironmentSchema).max(501).optional(),
         /**
          * The recipe the environment setup recorded from the default branch,
          * added by the runtime-worker (never by the product): the cell boots
@@ -360,6 +367,8 @@ export const RuntimeRunRequestedSchema = z.strictObject({
      * finding's Run, whose plan is closed.
      */
     configuredRoles: ConfiguredRolesSchema.optional(),
+    /** Email and password test accounts for the learned login: the cell signs in, nothing here is a value (environment-login.md). */
+    configuredLogins: ConfiguredLoginsSchema.optional(),
     appCredentials: z.record(z.string(), sealedToken).optional(),
     suite: z
         .strictObject({

@@ -1,4 +1,5 @@
 import { FakeEnvironmentRuntime } from '@libs/runtime/environment';
+import { IntentClassifier } from '../intent/intent-classifier';
 
 import { SCENARIOS } from '../../fake-cell/scenarios';
 import { shopRunRequest } from '../../e2e/fixtures';
@@ -995,20 +996,6 @@ describe('intent', () => {
         expect(commands.some((c) => c.startsWith('true '))).toBe(false);
     });
 
-    it('does not hand the pull request title to the intent classifier, whose eval has not run with one', async () => {
-        const { env } = envWithTests({ base: 0, pr: 0 });
-        const { deps, projection } = inMemoryRunDeps({ env, turns: turnsWith([ORDERS_SPEC], '{"intent":"intended","testId":"orders-spec"}') });
-        const classify = jest.spyOn(deps.intent, 'classify');
-        const base = shopRunRequest();
-        const req = { ...base, pullRequest: { ...base.pullRequest, title: 'Return 500 on empty cart' } };
-        await seed(projection, req);
-
-        await runRuntimeRun(req, deps);
-
-        expect(classify).toHaveBeenCalled();
-        for (const [, ctx] of classify.mock.calls) expect(ctx.title).toBeUndefined();
-    });
-
     it('a test the PR changes keeps the regression', async () => {
         const { env } = envWithTests({ base: 0, pr: 0 });
         const { deps, projection } = inMemoryRunDeps({ env, turns: turnsWith([ORDERS_SPEC], '{"intent":"intended","testId":"orders-spec"}') });
@@ -1597,7 +1584,7 @@ describe("a difference the PR's diff spells out (demo-nextjs#2)", () => {
 
     it('is reported as the intended change with both values, the check needing action, and no classifier turn', async () => {
         const { result, projection, published, req, classify } = await run(() => http(400, '{"error":"your cart is empty"}'));
-        expect(result).toMatchObject({ state: 'partly_tested', conclusion: 'action_required', title: 'Partly tested · 1 intended change' });
+        expect(result).toMatchObject({ state: 'partly_tested', conclusion: 'action_required', title: 'Tested · 1 change to confirm' });
         const probe = (await projection.get(req.runId))!.probes!.find((p) => p.probeId === 'orders-empty-cart')!;
         expect(probe).toMatchObject({
             verdict: 'finding',
@@ -1614,6 +1601,51 @@ describe("a difference the PR's diff spells out (demo-nextjs#2)", () => {
     it('a PR answer the diff does not add stays a regression', async () => {
         const { result } = await run(() => http(500, '{"error":"internal"}'));
         expect(result).toMatchObject({ state: 'regression', conclusion: 'failure', title: '1 regression' });
+    });
+});
+
+describe("a difference the PR's own text asks for (three intended refusals failed the check, 2026-12-28)", () => {
+    const http = (status: number, body: string) => ({ http: { status, headers: {}, body } });
+    const QUOTE = 'An order with no items is refused before the database is read.';
+    const run = async (pr: ReturnType<typeof http>, from: { fork?: boolean } = {}, main = http(200, '{"id":1}')) => {
+        const fake = new FakeEnvironmentRuntime({
+            shop: { ...SCENARIOS.shop, probes: { 'orders-empty-cart': { base: () => main, pr: () => pr } } },
+        });
+        const h = inMemoryRunDeps({ env: fake });
+        const base = shopRunRequest();
+        const req = { ...base, pullRequest: { ...base.pullRequest, ...from, title: 'Validate orders', description: QUOTE } };
+        const plan = JSON.parse(shopTurns[1].text);
+        jest.spyOn(h.deps.agent, 'plan').mockResolvedValue({ probes: [plan.probes[0]], tests: [], claims: [], rejected: [], cannotProve: [], explored: 0 });
+        const classifier = new IntentClassifier({ complete: async () => ({ text: JSON.stringify({ intent: 'intended', source: 'description', quote: QUOTE }), usage: { inputTokens: 1, outputTokens: 1 } }) });
+        const classify = jest.spyOn(classifier, 'classify');
+        h.deps.intent = classifier;
+        await seed(h.projection, req);
+        return { ...h, result: await runRuntimeRun(req, h.deps, { forkApproved: true }), classify };
+    };
+
+    it('a server error of main that the PR no longer answers is no regression, even from a fork', async () => {
+        const { result, published, classify } = await run(http(200, '{"flavors":[null]}'), { fork: true }, http(500, '{"message":"Internal error"}'));
+        expect(result).toMatchObject({ state: 'partly_tested', conclusion: 'action_required', title: 'Partly tested · 1 intended change' });
+        expect(classify).not.toHaveBeenCalled();
+        const comment = finalOnly(published).find((p) => p.kind === 'comment')!;
+        expect(comment.report!.paths[0]).toMatchObject({ intent: 'intended', intendedBy: 'recovered' });
+    });
+
+    it('waits for a person, with the sentence beside it, instead of failing the check', async () => {
+        const { result, published, classify } = await run(http(422, '{"message":"no items"}'));
+        expect(result).toMatchObject({ state: 'partly_tested', conclusion: 'action_required', title: 'Partly tested · 1 intended change' });
+        const [, ctx] = classify.mock.calls[0];
+        expect(ctx.sources).toEqual([{ source: 'title', text: 'Validate orders' }, { source: 'description', text: QUOTE }]);
+        expect(JSON.parse(ctx.requests!.get('orders-empty-cart') as string)).toEqual({ method: 'POST', path: '/orders', body: '{"items":[]}' });
+        const comment = finalOnly(published).find((p) => p.kind === 'comment')!;
+        expect(comment.report!.paths[0]).toMatchObject({ intent: 'intended', intendedBy: 'text', intendedQuote: { source: 'description', quote: QUOTE } });
+    });
+
+    it.each([
+        ['the PR answers a 5xx', http(500, '{"message":"boom"}'), {}],
+        ['the text comes from a fork', http(422, '{"message":"no items"}'), { fork: true }],
+    ])('stays a regression when %s', async (_, pr, from) => {
+        expect((await run(pr, from)).result).toMatchObject({ state: 'regression', conclusion: 'failure' });
     });
 });
 
@@ -1778,6 +1810,19 @@ describe('a changed page served by a service the recipe does not expose', () => 
         expect(stored.uncovered).toEqual([{ entryPoint: 'unmapped:src/views/Card.vue', reason: 'no_probe', noProbeCause: 'target_not_exposed', unreachableTarget: { service: 'dashboard', port: 8080 } }]);
     });
 
+    it('run.finished counts only the declined causes the report keeps: a file of a service that did not boot is not counted', async () => {
+        const h = inMemoryRunDeps({ env: new FakeEnvironmentRuntime(SCENARIOS) });
+        const base = shopRunRequest();
+        const req = shopRunRequest({ diff: [{ path: 'src/views/Card.vue', patch: PATCH, content: VUE }], environment: { ...base.environment, services: [{ name: 'dashboard', sourceRoots: ['src/views'] }] } });
+        jest.spyOn(h.deps.agent, 'plan').mockResolvedValue({ probes: [], tests: [], claims: [], rejected: [], cannotProve: ['src/views/Card.vue: needs a login'], explored: 1, declinedCauses: [{ entryPoint: 'unmapped:src/views/Card.vue', cause: 'needs_login' }] });
+        await seed(h.projection, req);
+        await runRuntimeRun(req, h.deps);
+        expect((await h.projection.get(req.runId))!.uncovered).toEqual([{ entryPoint: 'unmapped:src/views/Card.vue', reason: 'no_probe', noProbeCause: 'service_not_booted', notBootedService: 'dashboard' }]);
+        const finished = h.logged.filter((l: any) => l.msg === 'run.finished');
+        expect(finished).toHaveLength(1);
+        expect(finished[0]).not.toHaveProperty('declined');
+    });
+
     it('keeps planner_declined when the service did not boot or the port is already exposed', async () => {
         for (const bad of [{ service: 'ghost', port: 8080 }, { service: 'web', port: 3000 }]) {
             const { projection, req } = await run([{ entryPoint: 'unmapped:src/views/Card.vue', ...bad }]);
@@ -1831,6 +1876,38 @@ describe('what the cell reported of the Run\'s workloads', () => {
         await seed(h.projection, h.req);
         await runRuntimeRun(h.req, h.deps);
         expect((await h.projection.get(h.req.runId))!.workloadStates).toBeUndefined();
+    });
+});
+
+describe('changed files another environment of the repository tests', () => {
+    const source = (path: string) => ({ path, patch: '@@ -1,1 +1,1 @@\n-export const a = 1;\n+export const a = 2;', content: 'export const a = 2;\n' });
+    const OTHERS = [{ path: 'apps/owner/src/menu.ts', environment: 'owner' }, { path: 'apps/owner/Dockerfile', environment: 'owner' }];
+    const run = async (extra: ReturnType<typeof source>[], filesOfOtherEnvironments?: typeof OTHERS) => {
+        const h = inMemoryRunDeps({ env: new FakeEnvironmentRuntime(SCENARIOS) });
+        const shop = shopRunRequest();
+        const req = { ...shop, diff: [...shop.diff, ...extra], environment: { ...shop.environment, ...(filesOfOtherEnvironments ? { filesOfOtherEnvironments } : {}) } };
+        await seed(h.projection, req);
+        const result = await runRuntimeRun(req, h.deps);
+        const at = (await h.projection.get(req.runId))!;
+        return { result, at, report: finalOnly(h.published).find((p) => p.kind === 'comment')!.report! };
+    };
+    const owners = [source('apps/owner/src/menu.ts'), { path: 'apps/owner/Dockerfile', patch: '@@ -1,1 +1,1 @@\n-FROM node:22\n+FROM node:24', content: 'FROM node:24\n' }];
+
+    it('are named with their environment and hold nothing back', async () => {
+        const alone = await run([]);
+        const beside = await run(owners, OTHERS);
+        expect(beside.result).toMatchObject({ state: alone.result.state, conclusion: alone.result.conclusion, title: alone.result.title });
+        expect(beside.at.uncoveredEntryPoints).toEqual(alone.at.uncoveredEntryPoints);
+        expect(beside.at.filesOfOtherEnvironments).toEqual(OTHERS);
+        expect(beside.report).toMatchObject({ filesOfOtherEnvironments: [{ environment: 'owner', files: 2 }] });
+        expect(beside.report.dependencyChangeUntested).toBeUndefined();
+    });
+
+    it('count as untested where no environment has them', async () => {
+        const { at, report } = await run(owners);
+        expect(at.uncoveredEntryPoints).toContain('unmapped:apps/owner/src/menu.ts');
+        expect(report.dependencyChangeUntested).toBe(true);
+        expect(report.filesOfOtherEnvironments).toBeUndefined();
     });
 });
 

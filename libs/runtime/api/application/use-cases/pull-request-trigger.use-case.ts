@@ -39,7 +39,7 @@ import {
     type RuntimeRepositorySettingsRecord,
     type RuntimeSettingsStore,
 } from '../../domain/ports';
-import { EnvironmentNotPreparedException, RuntimeRunRequestBuilder } from '../run-request-builder.service';
+import { BaseEnvironmentChangedException, BasePredatesRecipeException, EnvironmentNotPreparedException, RuntimeRunRequestBuilder } from '../run-request-builder.service';
 import { RuntimeSuiteCiTrigger } from '../suite-ci-trigger.service';
 import { RuntimePullRequestDescriptions } from '../pr-author-description.service';
 import { NoGitConnectionForRunException, RuntimeRunEnqueuer } from '../runtime-run-enqueuer.service';
@@ -60,8 +60,8 @@ export { isAgentAuthor };
 export type TriggerOutcome =
     | { action: 'enqueued'; runId: string; trigger: 'pull_request' | 'comment' }
     | { action: 'cancelled'; reason: 'pr_closed' | 'superseded' }
-    /** `setup`: for `environment_not_ready`, where the environment's setup stands. */
-    | { action: 'skipped'; reason: string; detail?: string; setup?: SkippedSetupState }
+    /** `setup`: for `environment_not_ready`, where the environment's setup stands. `changedFile`: for `base_environment_changed`, the compose file that differs. */
+    | { action: 'skipped'; reason: string; detail?: string; setup?: SkippedSetupState; changedFile?: string }
     /** A repository in several environments that trigger on it: one outcome per environment. */
     | { action: 'per_environment'; outcomes: Array<EnvironmentOutcome & { environmentId: string }> };
 
@@ -124,7 +124,7 @@ export class RuntimePullRequestTriggerUseCase {
         @Inject(RUNTIME_RUN_PROJECTION_STORE)
         private readonly runs: Pick<RunProjectionReader, 'findLive' | 'list'>,
         @Inject(RUNTIME_GIT_PORT)
-        private readonly git: Pick<RuntimeGitPort, 'getPullRequestHead' | 'getPullRequestDiff' | 'userCanWrite' | 'isOrganizationMember' | 'repositoryReadAccess' | 'acknowledgeComment'>,
+        private readonly git: Pick<RuntimeGitPort, 'getPullRequestHead' | 'getPullRequestDiff' | 'userCanWrite' | 'isOrganizationMember' | 'isCommandByIdentity' | 'repositoryReadAccess' | 'acknowledgeComment'>,
         private readonly requests: RuntimeRunRequestBuilder,
         private readonly enqueuer: RuntimeRunEnqueuer,
         @Inject(RUNTIME_ENVIRONMENT_SETUP_READER)
@@ -222,13 +222,13 @@ export class RuntimePullRequestTriggerUseCase {
         const metadata = { organizationId: ev.organizationId, repositoryId: ev.repository.id, prNumber: ev.prNumber, event: ev.event, ...outcome };
         let reply: SkippedTriggerReplyOutcome['outcome'] | 'not_posted' | undefined;
         try {
-            reply = ev.event === 'comment' ? await this.answerSkipped(ev, outcome, facts) : undefined;
+            reply = ev.event === 'comment' ? await this.answerSkipped(ev, outcome, facts) : await this.answerSkippedAutomatic(ev, outcome, facts);
         } catch (error) {
             // The broker retries the event: the decision is idempotent and the answer's key posts it once.
             // Logged here, with the event's ids: the broker's consumer and retry handler log only the error's message.
             if (opts.reportFailures !== false) {
                 this.logger.warn({
-                    message: 'Runtime trigger: the answer to a skipped comment was not posted; retrying',
+                    message: 'Runtime trigger: the answer to a skipped trigger was not posted; retrying',
                     context: RuntimePullRequestTriggerUseCase.name,
                     error: error instanceof Error ? error : undefined,
                     metadata,
@@ -295,6 +295,8 @@ export class RuntimePullRequestTriggerUseCase {
             headSha: facts.head?.headSha ?? ev.headSha,
             reason: skipped.reason,
             ...(skipped.setup ? { setup: skipped.setup } : {}),
+            ...((skipped.reason === 'base_predates_recipe' || skipped.reason === 'base_environment_changed') && facts.head?.baseBranch ? { baseBranch: facts.head.baseBranch } : {}),
+            ...(skipped.changedFile ? { changedFile: skipped.changedFile } : {}),
         };
         try {
             return (await this.skipReplies.answer(request)).outcome;
@@ -302,6 +304,45 @@ export class RuntimePullRequestTriggerUseCase {
             // Any other answer is retried by the broker (execute); a broken connection's is not.
             if (!broken) throw error;
             return this.notPosted(ev, skipped.reason, 'post', error);
+        }
+    }
+
+    /**
+     * The answer on the PR to an automatic event (a push, an open) that the repository's rules would have run but whose
+     * base moved the environment: without it the PR silently gets no Proof. Only that reason is answered (every other
+     * automatic skip is the repository's own choice, or one a comment answers), and once per PR, not on every push.
+     * Nobody asked, so no permission is checked: the repository's rules chose to run. A post that fails is logged and the
+     * event goes on: a PR that can never take it (a locked conversation, no permission) must not send every push to the
+     * dead-letter queue, nor skip Proof Flows for it.
+     */
+    private async answerSkippedAutomatic(ev: RuntimePullRequestObserved, outcome: TriggerOutcome, facts: DecisionFacts): Promise<SkippedTriggerReplyOutcome['outcome'] | 'not_posted' | undefined> {
+        if (!this.skipReplies || ev.event === 'closed') return undefined;
+        // Only when no environment ran (another one's Run is the PR's Proof, and "did not run" would be wrong), and found
+        // among them all: another environment's own skip listed first must not hide it.
+        const outcomes = outcome.action === 'per_environment' ? outcome.outcomes : [outcome];
+        const skipped = outcomes.every((o) => o.action === 'skipped') ? outcomes.find((o): o is SkippedOutcome => o.action === 'skipped' && o.reason === 'base_environment_changed') : undefined;
+        if (!skipped) return undefined;
+        try {
+            const answered = await this.skipReplies.answer({
+                organizationId: ev.organizationId,
+                teamId: (facts.orgTeam ?? { teamId: ev.teamId }).teamId,
+                repositoryId: ev.repository.id,
+                prNumber: ev.prNumber,
+                headSha: facts.head?.headSha ?? ev.headSha,
+                reason: skipped.reason,
+                oncePerPullRequest: true,
+                ...(facts.head?.baseBranch ? { baseBranch: facts.head.baseBranch } : {}),
+                ...(skipped.changedFile ? { changedFile: skipped.changedFile } : {}),
+            });
+            return answered.outcome;
+        } catch (error) {
+            this.logger.warn({
+                message: 'Runtime trigger: the answer to a skipped automatic event was not posted; the event goes on',
+                context: RuntimePullRequestTriggerUseCase.name,
+                error: error instanceof Error ? error : undefined,
+                metadata: { organizationId: ev.organizationId, repositoryId: ev.repository.id, prNumber: ev.prNumber, event: ev.event, reason: skipped.reason },
+            });
+            return 'not_posted';
         }
     }
 
@@ -637,6 +678,10 @@ export class RuntimePullRequestTriggerUseCase {
         } catch (e) {
             // Not a pinning problem: the environment's own image is not there yet (it can be, on the next comment).
             if (e instanceof EnvironmentNotPreparedException) return { action: 'skipped', reason: 'environment_not_prepared', detail: e.message };
+            // The PR's base commit has none of the recipe's compose files: its base cannot boot until the branch is updated.
+            if (e instanceof BasePredatesRecipeException) return { action: 'skipped', reason: 'base_predates_recipe', detail: e.message };
+            // A compose file of the recipe moved on the base since the branch: the two sides would boot different environments.
+            if (e instanceof BaseEnvironmentChangedException) return { action: 'skipped', reason: 'base_environment_changed', detail: e.message, changedFile: e.path };
             // A repository of the environment Kodus cannot pin never becomes valid on a retry of this event.
             if (e instanceof ConflictException) return { action: 'skipped', reason: 'workspace_unresolved', detail: e.message };
             // Nor does a Git connection that cannot give the Runtime its download token (a PAT, no App installation).
@@ -674,6 +719,12 @@ export class RuntimePullRequestTriggerUseCase {
             });
             return undefined;
         };
+        // Who asked is the webhook's word, and a webhook may not be signed: the comment is read back first.
+        if (!ev.commentId) return false;
+        const asked = await this.git
+            .isCommandByIdentity({ ...orgTeam, ...repo, prNumber: ev.prNumber, commentId: ev.commentId, identity })
+            .catch(failed('comment'));
+        if (asked !== true) return asked;
         if (who === 'anyone_in_org') {
             return this.git.isOrganizationMember({ ...orgTeam, identity }).catch(failed('organization_member'));
         }

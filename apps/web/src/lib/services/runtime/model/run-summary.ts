@@ -1,5 +1,7 @@
+import { filesByEnvironment } from "@libs/runtime/contracts/other-environments";
+
 import type { RunState, RuntimeRun, RunUncovered } from "../contracts";
-import { isFailingOutcome, isUnreachableOnly } from "../labels";
+import { isFailingOutcome, isToConfirm, isUnreachableOnly } from "../labels";
 import { baseVersionLabel } from "./base-version";
 import {
     bootFailureDetailOf,
@@ -93,6 +95,21 @@ const BUDGET_STOPS: Record<
         todo: "The budget resets at 00:00 UTC; Run again after that.",
         again: true,
     },
+    fork_day: {
+        headline: "Pull requests from forks used up their model budget for the day",
+        explanation:
+            "Kody stopped before a verdict because pull requests from forks reached the daily model budget they share.",
+        todo: "The budget resets at 00:00 UTC; Run again after that.",
+        again: true,
+    },
+};
+
+/** A budget cause this page does not know yet (a newer API sends it): said neutrally. */
+const UNKNOWN_BUDGET_STOP = {
+    headline: "Kody stopped this Run because a model budget was used up",
+    explanation: "Kody stopped before a verdict because one of the model budgets was reached.",
+    todo: "Run again once the budget resets or the limit is raised.",
+    again: true,
 };
 
 /** What an errored Run says per closed cause (the API serves the same cause; `kodusSide` marks the ones that are ours). */
@@ -256,6 +273,22 @@ const exercisedSentence = (
     ];
 };
 
+/** The changed files the repository's other environments test, by environment: this Run says nothing about them. */
+const otherEnvironmentsSentence = (
+    files: RuntimeRun["filesOfOtherEnvironments"],
+): RichText[] => {
+    if (!files?.length) return [];
+    const by = filesByEnvironment(files);
+    const names = by.map((e) => e.environment);
+    return [
+        [
+            `${plural(files.length, "changed file")} ${files.length === 1 ? "belongs" : "belong"} to ${names.length === 1 ? "another environment" : "other environments"}, not tested here: `,
+            ...codeList(names),
+            ".",
+        ],
+    ];
+};
+
 /** The neutral facts, one sentence each, in the order a reader weighs them. */
 export const factSentences = (facts: RunFacts): RichText[] => {
     const out: RichText[] = [];
@@ -356,6 +389,7 @@ const summaryFor = (
                 | "providerQuota"
                 | "errorCause"
                 | "check"
+                | "filesOfOtherEnvironments"
             >
         >,
     runPaths: Pick<
@@ -514,7 +548,10 @@ const summaryFor = (
         ),
     ];
     const variables = missingVariables(run.uncovered);
-    const facts$ = factSentences(facts);
+    const facts$ = [
+        ...factSentences(facts),
+        ...otherEnvironmentsSentence(run.filesOfOtherEnvironments),
+    ];
     const coverTodo = (): RunSummary["todo"] =>
         variables.length
             ? {
@@ -547,7 +584,10 @@ const summaryFor = (
     switch (state) {
         case "errored": {
             if (run.budgetCause) {
-                const budget = BUDGET_STOPS[run.budgetCause];
+                // A cause this page does not know (a newer API): a neutral text, never a crash.
+                const budget = Object.hasOwn(BUDGET_STOPS, run.budgetCause)
+                    ? BUDGET_STOPS[run.budgetCause]
+                    : UNKNOWN_BUDGET_STOP;
                 return {
                     headline: budget.headline,
                     explanation: [[budget.explanation]],
@@ -875,7 +915,11 @@ const summaryFor = (
             const tested = runPaths.testedCount;
             // The Runtime's check is neutral: only changes no request reaches are left (run-state.ts onlyUnreachableLeft).
             const reviewAsCode = isUnreachableOnly(run);
-            const headline = reviewAsCode
+            // Everything was tested: only a person's word on the changes is left (run-state.ts onlyIntendedLeft).
+            const toConfirm = isToConfirm(run);
+            const headline = toConfirm
+                ? `Kody tested everything: confirm ${intended.length === 1 ? "one change" : `${intended.length} changes`}`
+                : reviewAsCode
                 ? "No request reaches what is left: review it as code"
                 : tested === 0
                     ? "Kody could not test any path of this PR"
@@ -913,6 +957,16 @@ const summaryFor = (
                     todo: {
                         text: [
                             "Review the files under Not tested as code: running again would not reach them.",
+                        ],
+                    },
+                };
+            if (toConfirm)
+                return {
+                    headline,
+                    explanation,
+                    todo: {
+                        text: [
+                            "Confirm each change is the one you want: nothing needs to run again.",
                         ],
                     },
                 };

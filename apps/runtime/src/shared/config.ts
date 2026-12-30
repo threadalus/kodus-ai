@@ -1,7 +1,7 @@
 import { type IsolationMinimum, IsolationMinimumSchema } from '@libs/runtime/contracts/isolation';
 import { createHash, createPublicKey } from 'crypto';
 import { envInteger, requireEnvInt } from '@libs/runtime/contracts/env-int';
-import { DEFAULT_EXERCISED_LINES_THRESHOLD_PERCENT, DEFAULT_MAX_TOKENS_PER_RUN } from '@libs/runtime/contracts/limits';
+import { DEFAULT_EXERCISED_LINES_THRESHOLD_PERCENT } from '@libs/runtime/contracts/limits';
 import { readFileSync } from 'fs';
 import { isIP } from 'net';
 
@@ -113,7 +113,8 @@ export interface RuntimeConfig {
     imageStoreSigningKey?: string;
     /** Hub: the longest a suite shard's claim waits for the PR image its builder is pushing, in ms (RUNTIME_PR_IMAGE_WAIT_SECONDS; default 1800). After it, or when the builder ends without one, the shard builds. */
     prImageWaitMs: number;
-    maxTokensPerRun: number;
+    /** What a Run may spend in tokens (RUNTIME_MAX_TOKENS_PER_RUN), when an operator set it; absent, no limit. */
+    maxTokensPerRun?: number;
     /** Product API base URL of the LLM gateway (RUNTIME_LLM_GATEWAY_URL); unset → recorded responses. */
     llmGatewayUrl?: string;
     /**
@@ -188,7 +189,7 @@ export interface WorkerConfig extends RuntimeConfig {
     ecsTaskProtection?: { agentUri: string };
     admission: AdmissionLimits & { retryMs: number; leaseMs: number; attemptConcurrency: number; attemptPerOrg: number };
     /**
-     * RUNTIME_SETUP_PER_ORG (1..32, default 4): environment setups of one org
+     * RUNTIME_SETUP_PER_ORG (1..64, default RUNTIME_SETUP_CONCURRENCY: no limit of its own): environment setups of one org
      * that run at once on the setup queue; the next waits its turn. Cell
      * capacity is still guarded by admission and the capacity wait.
      */
@@ -199,11 +200,11 @@ export interface WorkerConfig extends RuntimeConfig {
      * the LLM for a recipe; it waits its turn on the setup queue, or as setup_limit under durable admission.
      */
     setupConcurrency: number;
-    /** RUNTIME_SUITE_PER_ORG (1..32, default 8): e2e suite runs of one org that run at once on the suite queue. */
+    /** RUNTIME_SUITE_PER_ORG (1..64, default RUNTIME_SUITE_CONCURRENCY: no limit of its own): e2e suite runs of one org that run at once on the suite queue. */
     suitePerOrg: number;
     /** RUNTIME_SUITE_CONCURRENCY (1..64, default 16, never above RUNTIME_GLOBAL_CONCURRENCY): suite runs across the app. */
     suiteConcurrency: number;
-    /** RUNTIME_SUITE_MAX_HOSTS (1..64, default 20): the hosts one suite run asks for at most, whatever its recipe's `suite.shards` says. */
+    /** RUNTIME_SUITE_MAX_HOSTS (1..64, default 24, the most `suite.shards` takes, so the recipe decides): the hosts one suite run asks for at most. */
     suiteMaxHosts: number;
     /** RUNTIME_SUITE_BASELINE_CADENCE_HOURS (1..720, default 24): main goes no longer than this without a full suite run; between them a baseline runs only when the suite digest or the coverage map needs it (docs/runtime/e2e-suites.md 7.2). */
     suiteBaselineCadenceHours: number;
@@ -241,6 +242,11 @@ export interface WorkerConfig extends RuntimeConfig {
      * waves, and a Run holds its slot up to 45 min, so the last wave starts within ~90 min.
      */
     queueTimeoutMs: number;
+    /**
+     * How long a setup waits for an earlier setup of its environment (`setup:turn`). Not an env var: unset, the
+     * worker keeps SETUP_TURN_MAX_WAIT_MS (3 h, worker/dbos/setup-turn.ts); the workflow specs shorten it.
+     */
+    setupTurnMaxWaitMs?: number;
     /**
      * RUNTIME_ISOLATION_MINIMUM (any | kernel | vm): the least isolation every Run and setup claim
      * asks (isolation-architecture.md C1); the hub places a claim only on a cell that satisfies it,
@@ -416,7 +422,8 @@ export function loadRuntimeConfig(env: Env = process.env): RuntimeConfig {
         proxyProtocolFrom: proxyProtocolFrom(env),
         metricsPort: env.RUNTIME_METRICS_PORT ? int(env, 'RUNTIME_METRICS_PORT', 0, 1) : undefined,
         envDriver: z.enum(['fake', 'hub']).parse(env.RUNTIME_ENV_DRIVER || 'hub'),
-        partitionConcurrency: int(env, 'RUNTIME_ORG_CONCURRENCY', 32, 1),
+        // No limit per org unless an operator sets one: the only bound is what the deployment runs at once.
+        partitionConcurrency: int(env, 'RUNTIME_ORG_CONCURRENCY', int(env, 'RUNTIME_GLOBAL_CONCURRENCY', 128, 1), 1),
         globalConcurrency: int(env, 'RUNTIME_GLOBAL_CONCURRENCY', 128, 1),
         orgSharedClaimCap: int(env, 'RUNTIME_ORG_SHARED_CLAIM_CAP', DEFAULT_ORG_SHARED_CLAIM_CAP, 1),
         machineMinutesPerOrgDay: int(env, 'RUNTIME_MACHINE_MINUTES_PER_ORG_DAY', DEFAULT_MACHINE_MINUTES_PER_ORG_DAY, 0),
@@ -424,7 +431,7 @@ export function loadRuntimeConfig(env: Env = process.env): RuntimeConfig {
         productSecretsReadUrl: env.RUNTIME_PRODUCT_SECRETS_READ_URL || undefined,
         imageStoreSigningKey: file(env, 'RUNTIME_IMAGE_STORE_SIGNING_KEY'),
         prImageWaitMs: boundedInt(env, 'RUNTIME_PR_IMAGE_WAIT_SECONDS', 1800, 0, 7200) * 1000,
-        maxTokensPerRun: int(env, 'RUNTIME_MAX_TOKENS_PER_RUN', DEFAULT_MAX_TOKENS_PER_RUN, 1),
+        ...(env.RUNTIME_MAX_TOKENS_PER_RUN?.trim() ? { maxTokensPerRun: int(env, 'RUNTIME_MAX_TOKENS_PER_RUN', 1, 1) } : {}),
         llmGatewayUrl: env.RUNTIME_LLM_GATEWAY_URL || undefined,
         sourceLinks: onOff(env, 'RUNTIME_SOURCE_LINK', true),
         ...previewSettings(env),
@@ -695,11 +702,11 @@ export function loadWorkerConfig(env: Env = process.env): WorkerConfig {
             // A durable request waits for its execution as long as a Run waits in the queue.
             waitMs: queueTimeoutMs,
         },
-        setupPerOrg: boundedInt(env, 'RUNTIME_SETUP_PER_ORG', 4, 1, 32),
+        setupPerOrg: boundedInt(env, 'RUNTIME_SETUP_PER_ORG', setupConcurrency, 1, 64),
         setupConcurrency,
-        suitePerOrg: boundedInt(env, 'RUNTIME_SUITE_PER_ORG', 8, 1, 32),
+        suitePerOrg: boundedInt(env, 'RUNTIME_SUITE_PER_ORG', suiteConcurrency, 1, 64),
         suiteConcurrency,
-        suiteMaxHosts: boundedInt(env, 'RUNTIME_SUITE_MAX_HOSTS', 20, 1, 64),
+        suiteMaxHosts: boundedInt(env, 'RUNTIME_SUITE_MAX_HOSTS', 24, 1, 64),
         suiteBaselineCadenceHours: boundedInt(env, 'RUNTIME_SUITE_BASELINE_CADENCE_HOURS', 24, 1, 720),
         suiteSharedPrImage: flag01(env, 'RUNTIME_SUITE_SHARED_PR_IMAGE'),
         suiteShortCypressBatches: flag01(env, 'RUNTIME_SUITE_SHORT_CYPRESS_BATCHES'),
@@ -763,6 +770,8 @@ export interface FleetConfig extends RuntimeConfig {
     /** What a new host enrolls with: the hub's public URL (RUNTIME_FLEET_HUB_PUBLIC_URL) and its CA (RUNTIME_TLS_CA). */
     hubPublicUrl: string;
     hubCa: string;
+    /** What a new host reads environment credentials from, through the hub (RUNTIME_OPENBAO_RELAY=on, as on the hub); absent: hosts receive no secret. */
+    hostVault?: { address: string; ca: string };
     reconcileIntervalMs: number;
     /** RUNTIME_FLEET_ORG_MIN_HOSTS (1..1000, default 1): the hosts an org may always hold of a pool before its fair share holds it back while other orgs wait. */
     orgMinHosts: number;
@@ -827,6 +836,7 @@ export function loadFleetConfig(env: Env = process.env): FleetConfig {
         installation,
         hubPublicUrl,
         hubCa: base.tls?.ca ?? '',
+        ...fleetHostVault(env),
         reconcileIntervalMs: boundedInt(env, 'RUNTIME_FLEET_RECONCILE_MS', 15_000, 1_000, 300_000),
         orgMinHosts: boundedInt(env, 'RUNTIME_FLEET_ORG_MIN_HOSTS', 1, 1, 1_000),
         templateFreshness: {
@@ -1000,6 +1010,15 @@ function onOff(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean
     if (flag === 'on') return true;
     if (flag === 'off') return false;
     throw new Error(`${name} must be on or off`);
+}
+
+/** The vault the fleet's new hosts are told of: only with the hub's relay on, since no host may dial OpenBao itself. The CA is the file's text. */
+export function fleetHostVault(env: NodeJS.ProcessEnv): { hostVault?: { address: string; ca: string } } {
+    if (!openBaoRelay(env).openBaoRelay) return {};
+    const file = env.RUNTIME_OPENBAO_CA_FILE?.trim();
+    const ca = file ? readFileSync(file, 'utf8') : '';
+    if (!ca.includes('BEGIN CERTIFICATE') || ca.includes('PRIVATE KEY')) throw new Error('RUNTIME_OPENBAO_RELAY=on on the fleet needs RUNTIME_OPENBAO_CA_FILE: the CA of the OpenBao certificate, and no key in it');
+    return { hostVault: { address: new URL(env.RUNTIME_OPENBAO_ADDR!.trim()).origin, ca } };
 }
 
 /** RUNTIME_OPENBAO_RELAY (on/off, default off) with the host and port of RUNTIME_OPENBAO_ADDR. */

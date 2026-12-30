@@ -1,4 +1,4 @@
-import { checkPlanSubmission, validUnreachableTargets } from './run-plan';
+import { checkPlanSubmission, lineCovers, planProblems, RUN_PLAN_LIMITS, RunPlanRequestSchema, RunPlanResponseSchema, validUnreachableTargets } from './run-plan';
 
 const scope = { mapped: ['POST /orders'], unmappedFiles: [] };
 const probe = {
@@ -91,6 +91,51 @@ describe('the compare list of an HTTP probe', () => {
     });
 });
 
+// Behavior (seen on a real PR, twice): three screen checks were refused three times for no time limit and for an expectText
+// that was only the text, and the Run tested nothing.
+describe('what a planner leaves out of a probe and can only mean one way', () => {
+    const planned = (spec: object) => checkPlanSubmission({ probes: [{ entryPoint: 'GET /x', probe: { id: 'home', purpose: 'opens', expected: 'it shows', compare: ['status'], spec } }] }, { mapped: ['GET /x'], unmappedFiles: [] });
+    const target = { service: 'web', port: 3000 };
+
+    it('a screen check takes the time limit and the window of the prompt, and reads the element that shows a bare text', () => {
+        const { probes, rejected } = planned({ kind: 'browser', steps: [{ goto: '/' }, { expectText: 'Paused "now"' }] });
+        expect(rejected).toEqual([]);
+        expect(probes[0].probe.spec).toEqual({ kind: 'browser', steps: [{ goto: '/' }, { expectText: [':text("Paused \\"now\\"")', 'Paused "now"'] }], viewport: { width: 1280, height: 720 }, timeoutMs: 60_000 });
+    });
+
+    it('a request takes the time limit of the prompt', () => {
+        const { probes, rejected } = planned({ kind: 'http', target, method: 'GET', path: '/x' });
+        expect(rejected).toEqual([]);
+        expect(probes[0].probe.spec).toMatchObject({ timeoutMs: 30_000 });
+    });
+
+    it('what it did write stays, and a wrong value is still refused', () => {
+        const { probes } = planned({ kind: 'http', target, method: 'GET', path: '/x', timeoutMs: 5_000 });
+        expect(probes[0].probe.spec).toMatchObject({ timeoutMs: 5_000 });
+        expect(planned({ kind: 'http', target, method: 'GET', path: '/x', timeoutMs: 'long' }).probes).toEqual([]);
+        expect(planned({ kind: 'browser', steps: 'open the page' }).probes).toEqual([]);
+        expect(planned({ kind: 'browser', steps: [{ goto: '/' }, { expectText: 'Orders >> Paid' }] }).rejected).toEqual([{ reason: 'probe home: spec.steps.1.expectText: must be a list of two, ["selector", "text"]' }]);
+    });
+
+    // Seen on a real PR: three right screen checks were refused three times for a pause in milliseconds and an address beside the steps.
+    it("takes the pauses and the address Playwright's own API has, and opens the page the address names", () => {
+        const steps = [{ waitFor: 3_000 }, { click: '#a' }, { waitFor: '1500' }, { waitFor: '#done' }, { waitFor: 200 }, { screenshot: 'end' }];
+        const opened = (over: object) => {
+            const { probes, rejected } = planned({ kind: 'browser', steps, ...over });
+            return rejected.length ? rejected.map((r) => r.reason).join() : (probes[0].probe.spec as { steps: unknown[] }).steps;
+        };
+        const played = [{ click: '#a' }, { waitFor: '#done' }, { screenshot: 'end' }];
+        expect(opened({ url: 'http://127.0.0.1:9000/orders?tab=1' })).toEqual([{ goto: '/orders?tab=1' }, ...played]);
+        expect(opened({ url: 'http://localhost:9000' })).toEqual([{ goto: '/' }, ...played]);
+        expect(opened({ url: '/orders', steps: [{ goto: '/list' }, ...steps] })).toEqual([{ goto: '/list' }, ...played]);
+        // Another host's page is not this app's: the refusal says so.
+        expect(opened({ url: 'https://shop.example.test/orders' })).toContain('url');
+        expect(opened({ url: '//shop.example.test/orders' })).toContain('url');
+        // Without the pause the picture is taken before what the click set off is drawn: the planner names what to wait for.
+        expect(opened({ steps: [{ goto: '/' }, { click: '#a' }, { waitFor: 1_500 }, { screenshot: 'end' }] })).toBe('probe home: spec.steps.2.waitFor: Invalid input: expected string, received number');
+    });
+});
+
 describe('browser exploration selectors promoted to replay', () => {
     const browser = (selector: string) => ({ ...probe, spec: { kind: 'browser', steps: [{ goto: '/' }, { click: selector }, { screenshot: 'result' }], viewport: { width: 800, height: 600 }, timeoutMs: 10_000 } });
     it.each(['@e3', ' @e1 ', ' text=Save', '  internal:role=button', '//input', 'div >> text=Save'])('refuses ephemeral selector %s in a final plan', (selector) => {
@@ -146,6 +191,12 @@ describe('plan check against the entry finder candidates (reach)', () => {
 
     it('accepts a request that matches an unknown candidate, with its :param', () => {
         expect(plan(http('GET', '/quote/42')).rejected).toEqual([]);
+    });
+
+    it('accepts a probe that reads what a given request wrote through a route that does', () => {
+        const given = [{ method: 'POST', path: '/order' }];
+        expect(plan(http('GET', '/orders/1/cost'), { entryPoint: 'POST /order', given }).rejected).toEqual([]);
+        expect(plan(http('GET', '/orders/1/cost'), { entryPoint: 'POST /order', given: [{ ...given[0], path: '/other' }] }).rejected).toHaveLength(1);
     });
 
     it('refuses the right path with the wrong method', () => {
@@ -220,6 +271,20 @@ describe('probe roles in a plan (docs/runtime/probe-roles.md)', () => {
 
     it('refuses any role when the recipe declares none', () => {
         expect(plan({ probe: withRole('admin') }).rejected).toEqual([{ reason: expect.stringContaining('(it declares none)') }]);
+    });
+
+    it('keeps a browser probe that names a test account, and refuses one that names a header role or an unknown account', () => {
+        const browser = (role: string) => ({ probes: [{ entryPoint: 'POST /orders', probe: { ...declared, compare: ['pixels'], spec: { kind: 'browser', role, steps: [{ goto: '/settings' }, { expectText: ['h1', 'Settings'] }], viewport: { width: 1280, height: 720 }, timeoutMs: 60_000 } } }] });
+        const accounts = { ...scope, roles: ['admin', 'viewer'], sessionRoles: ['viewer'] };
+        const kept = checkPlanSubmission(browser('viewer'), accounts);
+        expect(kept.rejected).toEqual([]);
+        expect((kept.probes[0].probe.spec as { role?: string }).role).toBe('viewer');
+        for (const role of ['admin', 'root']) {
+            const out = checkPlanSubmission(browser(role), accounts);
+            expect(out.probes).toEqual([]);
+            expect(out.rejected).toEqual([{ reason: expect.stringContaining(`role "${role}" is not a test account a browser can sign in as (accounts: viewer)`) }]);
+        }
+        expect(checkPlanSubmission(browser('viewer'), scope).rejected).toEqual([{ reason: expect.stringContaining('(the environment has none)') }]);
     });
 
     it('refuses a given request whose role is not declared', () => {
@@ -322,6 +387,14 @@ describe('a probe whose labels were written inside it', () => {
     // probes ("Unrecognized keys"), the last submission stood without them and two regressions went untested.
     const viaScope = { mapped: ['POST /orders'], unmappedFiles: ['src/services/cart-service.js'] };
 
+    it('names the route without the query the probe sends; the mark of an optional segment stays', () => {
+        const labels = (entryPoint: string, via?: string) => checkPlanSubmission({ probes: [{ entryPoint, ...(via ? { via } : {}), probe: declared }] }, viaScope).probes[0];
+        expect(labels('GET /carts?next=/a&page=2', viaScope.unmappedFiles[0])).toMatchObject({ entryPoint: 'GET /carts', via: viaScope.unmappedFiles[0] });
+        expect(labels('GET /carts/:id?', viaScope.unmappedFiles[0])).toMatchObject({ entryPoint: 'GET /carts/:id?' });
+        expect(labels('GET /carts/:id??page=2', viaScope.unmappedFiles[0])).toMatchObject({ entryPoint: 'GET /carts/:id?' });
+        expect(labels('POST /orders?dry=1')).toMatchObject({ entryPoint: 'POST /orders' });
+    });
+
     it('reads entryPoint and via written inside the probe as the item labels', () => {
         const plan = checkPlanSubmission(
             { probes: [{ probe: { ...declared, entryPoint: 'POST /carts/:id/items', via: 'src/services/cart-service.js' } }] },
@@ -349,6 +422,14 @@ describe('a probe whose labels were written inside it', () => {
 
 describe('the closed cause of a cannotProve entry', () => {
     const scoped = { mapped: ['POST /orders'], unmappedFiles: ['scripts/grants.sql'] };
+
+    it('keeps job_only, the cause for code only a queue, webhook, scheduled job or LLM call reaches', () => {
+        const plan = checkPlanSubmission(
+            { probes: [], cannotProve: ['POST /orders: only the queue consumer runs it'], cannotProveCauses: [{ entryPoint: 'POST /orders', cause: 'job_only' }] },
+            scoped,
+        );
+        expect(plan.declinedCauses).toEqual([{ entryPoint: 'POST /orders', cause: 'job_only' }]);
+    });
 
     it('keeps a known cause for an entry point or unmapped file of the diff, once each (any cause but no_request_reaches wins), and drops anything else', () => {
         const plan = checkPlanSubmission(
@@ -396,5 +477,132 @@ describe('the closed cause of a cannotProve entry', () => {
         const plan = checkPlanSubmission({ probes: [], cannotProve: files.map((f) => `${f}: no request`), cannotProveCauses: causes }, { mapped: [], unmappedFiles: files });
         expect(plan.declinedCauses).toHaveLength(50);
         expect(plan.declinedCauses[0]).toEqual({ entryPoint: 'unmapped:scripts/s0.sql', cause: 'other' });
+    });
+});
+
+describe('commands on the base machine a plan may run', () => {
+    const body = (execLeft: number) => ({ runId: '11111111-1111-4111-8111-111111111111', round: 0, entryPoints: [], changedPaths: [], diff: '', targets: [], execLeft, observations: [] });
+    const explore = (n: number) => ({ status: 'explore', commands: Array.from({ length: n }, (_, i) => `wget -qO- http://localhost:3000/r${i}`), usage: { inputTokens: 0, outputTokens: 0 }, steps: 1 });
+
+    it('allows 8 over the plan (5 left too few to try the route that runs the change), never more', () => {
+        expect(RUN_PLAN_LIMITS.maxExplore).toBe(8);
+        expect(RunPlanRequestSchema.safeParse(body(8)).success).toBe(true);
+        expect(RunPlanRequestSchema.safeParse(body(9)).success).toBe(false);
+        expect(RunPlanResponseSchema.safeParse(explore(8)).success).toBe(true);
+        expect(RunPlanResponseSchema.safeParse(explore(9)).success).toBe(false);
+    });
+});
+
+describe('a path the running app can serve', () => {
+    const at = (path: string, given?: unknown) => checkPlanSubmission({ probes: [{ entryPoint: 'POST /orders', probe: { ...declared, spec: { ...declared.spec, path } }, ...(given ? { given } : {}) }] }, scope);
+
+    // Behavior: a route's declaration copied as the request answers 404 on both sides and reads as "no difference", in any framework's notation.
+    it.each(['/api/0/organizations/{organization_id_or_slug}/', '/t/:topic_id/invite-group', '/users/<int:user_id>/', '/users/<id>'])('refuses %s, whose parameter was never given a value', (path) => {
+        const plan = at(path);
+        expect(plan.probes).toEqual([]);
+        expect(plan.rejected).toEqual([{ reason: expect.stringContaining('put a real value') }]);
+    });
+
+    it('refuses a given request with the same mistake', () => {
+        const plan = at('/orders', [{ method: 'POST', path: '/realms/{realm}/items' }]);
+        expect(plan.probes).toEqual([]);
+        expect(plan.rejected[0].reason).toContain('given[0]');
+    });
+
+    it.each(['/orders/1', '/v1/documents:batchGet', '/orders?filter={"a":1}', '/time/10:30'])('keeps %s', (path) => {
+        expect(at(path).rejected).toEqual([]);
+    });
+
+    it('keeps a value a given request captured', () => {
+        expect(at('/orders/{{id}}', [{ method: 'POST', path: '/orders', capture: { id: '$.id' } }]).rejected).toEqual([]);
+    });
+});
+
+describe('captured names written as code writes them', () => {
+    const json = { 'Content-Type': 'application/json' };
+    const signedIn = (names: { token: string; team: string; org?: string }) => ({
+        probes: [
+            {
+                entryPoint: 'POST /orders',
+                given: [
+                    { method: 'POST', path: '/login', headers: json, body: '{"email":"a@example.com"}', capture: { [names.token]: '$.data.accessToken' } },
+                    { method: 'GET', path: '/team', headers: { Authorization: `Bearer {{${names.token}}}` }, capture: { [names.team]: '$.data[0].teamId', ...(names.org ? { [names.org]: '$.data[0].org' } : {}) } },
+                ],
+                probe: { ...declared, spec: { ...declared.spec, path: `/orders/{{${names.team}}}`, headers: { ...json, Authorization: `Bearer {{${names.token}}}` }, body: `{"teamId":"{{${names.team}}}"}` } },
+            },
+        ],
+    });
+
+    // Behavior: a plan right in everything else lost every probe, and its Run, to a name spelled teamId.
+    it('are taken as the protocol spells them, in every use, with fields and JSON paths untouched', () => {
+        const plan = checkPlanSubmission(signedIn({ token: 'accessToken', team: 'teamID' }), scope);
+        expect(plan.rejected).toEqual([]);
+        expect(plan.probes[0].given).toEqual([
+            expect.objectContaining({ capture: { access_token: '$.data.accessToken' } }),
+            expect.objectContaining({ headers: { Authorization: 'Bearer {{access_token}}' }, capture: { team_id: '$.data[0].teamId' } }),
+        ]);
+        expect(plan.probes[0].probe.spec).toMatchObject({ path: '/orders/{{team_id}}', headers: { Authorization: 'Bearer {{access_token}}' }, body: '{"teamId":"{{team_id}}"}' });
+        expect(checkPlanSubmission({ probes: plan.probes }, scope).probes).toEqual(plan.probes);
+    });
+
+    it('are refused when two of them would become one', () => {
+        const plan = checkPlanSubmission(signedIn({ token: 'token', team: 'teamId', org: 'team_id' }), scope);
+        expect(plan.probes).toEqual([]);
+        expect(plan.rejected[0].reason).toContain('capture');
+    });
+});
+
+describe('what a plan declines (cannotProve)', () => {
+    const files = Array.from({ length: 80 }, (_, i) => `apps/mobile/owner/screen${i}.tsx`);
+    const declines = (cannotProve: unknown[], unmappedFiles = files, mapped: string[] = []) => planProblems(checkPlanSubmission({ probes: [], cannotProve }, { mapped, unmappedFiles }));
+
+    it('takes one line for a folder, and still asks for a file outside it', () => {
+        expect(declines(['apps/mobile/owner/: the environment does not serve the owner app'])).toEqual([]);
+        expect(declines(['unmapped:apps/mobile/owner/**: the environment does not serve the owner app'])).toEqual([]);
+        expect(declines(['apps/mobile/owner/: the environment does not serve the owner app'], [...files, 'apps/api/orders.ts'])).toEqual(['apps/api/orders.ts: no probe tests it and it is not in cannotProve']);
+    });
+
+    it('refuses a folder that is most of a repository', () => {
+        expect(declines(['apps/: no route reaches it'], files.slice(0, 1))).toEqual([`${files[0]}: no probe tests it and it is not in cannotProve`]);
+    });
+
+    it('never declines a route by its folder', () => {
+        expect(declines(['apps/mobile/owner/: no route reaches it'], [], ['GET /orders'])).toEqual(['GET /orders: no probe tests it and it is not in cannotProve']);
+    });
+
+    // Behavior: a later Run reuses the plan only for files a line names, so no line may cover a file the planner never declared.
+    it('keeps each line as written: files of one folder that share a reason do not become the folder', () => {
+        const out = checkPlanSubmission({ probes: [], cannotProve: files.map((f) => `${f}: only the owner app shows it`) }, { mapped: [], unmappedFiles: files });
+        expect(planProblems(out)).toEqual([]);
+        expect(out.cannotProve).toHaveLength(files.length);
+        expect(out.cannotProve.some((line) => lineCovers(line, 'unmapped:apps/mobile/owner/undeclared.tsx'))).toBe(false);
+    });
+
+    it('a long line is never cut inside a character', () => {
+        const [line] = checkPlanSubmission({ probes: [], cannotProve: [`${'a'.repeat(499)}😀 later`] }, { mapped: [], unmappedFiles: [] }).cannotProve;
+        expect(line).toBe('a'.repeat(499));
+    });
+
+    it('accepts more lines than a plan keeps, and the answer to the worker still fits its contract', () => {
+        const many = Array.from({ length: 250 }, (_, i) => `apps/mobile/owner/screen${i}.tsx`);
+        const out = checkPlanSubmission({ probes: [], cannotProve: many.map((f) => `${f}: only the owner app shows it`) }, { mapped: [], unmappedFiles: many });
+        expect(planProblems(out)).toEqual([]);
+        expect(out.cannotProve).toHaveLength(200);
+        const plan = { probes: [], tests: [], claims: [], cannotProve: out.cannotProve };
+        expect(RunPlanResponseSchema.safeParse({ status: 'planned', plan, rejected: [], usage: { inputTokens: 0, outputTokens: 0 }, steps: 1 }).error).toBeUndefined();
+    });
+
+    it('says a folder line is possible when many files are left out', () => {
+        expect(declines([]).at(-1)).toContain('One cannotProve line may name a folder');
+    });
+
+    it.each([['x'], ['n/a'], ['']])('refuses the reason "%s"', (why) => {
+        expect(declines([`${files[0]}: ${why}`], files.slice(0, 1))).toEqual([expect.stringContaining(`cannotProve gives no reason for ${files[0]}:`)]);
+    });
+
+    it('reads the reason of a route and of a path with a parameter', () => {
+        expect(declines(['GET /orders/:id: needs a login'], [], ['GET /orders/:id'])).toEqual([]);
+        expect(declines(['GET /orders/:id: x'], [], ['GET /orders/:id'])).toEqual([expect.stringContaining('gives no reason for GET /orders/:id:')]);
+        expect(declines(['app/(shop)/[id]/page.tsx: only a browser shows it'], ['app/(shop)/[id]/page.tsx'])).toEqual([]);
     });
 });
