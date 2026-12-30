@@ -26,6 +26,7 @@ const (
 	MessageTypeClaimRenew      MessageType = "claim.renew"
 	MessageTypeClaimRelease    MessageType = "claim.release"
 	MessageTypeBrowserExplore  MessageType = "browser.explore"
+	MessageTypeSessionOpen     MessageType = "session.open"
 	MessageTypeProbeRun        MessageType = "probe.run"
 	MessageTypeExec            MessageType = "exec"
 	MessageTypeUpload          MessageType = "upload"
@@ -35,6 +36,7 @@ const (
 	MessageTypeMachineReset    MessageType = "machine.reset"
 	MessageTypeClaimSnapshot   MessageType = "claim.snapshot"
 	MessageTypeClaimExercised  MessageType = "claim.exercised"
+	MessageTypeClaimSource     MessageType = "claim.source"
 	MessageTypeStepResult      MessageType = "step.result"
 	MessageTypeStepStream      MessageType = "step.stream"
 	MessageTypeImageBake       MessageType = "image.bake"
@@ -308,6 +310,7 @@ const (
 	ClaimAcquireBodyEnvironmentBindingsItemConsumerSuite ClaimAcquireBodyEnvironmentBindingsItemConsumer = "suite"
 	ClaimAcquireBodyEnvironmentBindingsItemConsumerProbe ClaimAcquireBodyEnvironmentBindingsItemConsumer = "probe"
 	ClaimAcquireBodyEnvironmentBindingsItemConsumerApp   ClaimAcquireBodyEnvironmentBindingsItemConsumer = "app"
+	ClaimAcquireBodyEnvironmentBindingsItemConsumerLogin ClaimAcquireBodyEnvironmentBindingsItemConsumer = "login"
 )
 
 type ClaimAcquireBodyEnvironmentBindingsItem struct {
@@ -318,6 +321,7 @@ type ClaimAcquireBodyEnvironmentBindingsItem struct {
 	Header   *string                                         `json:"header,omitempty"`
 	Scheme   *string                                         `json:"scheme,omitempty"`
 	Service  *string                                         `json:"service,omitempty"`
+	EmailRef *string                                         `json:"emailRef,omitempty"`
 }
 
 type ClaimAcquireBodySecretsItem struct {
@@ -658,6 +662,7 @@ type BrowserProbeViewport struct {
 
 type BrowserExploreRequest struct {
 	Target    *ProbeTarget         `json:"target,omitempty"`
+	Role      *string              `json:"role,omitempty"`
 	Steps     []BrowserExploreStep `json:"steps"`
 	Viewport  BrowserProbeViewport `json:"viewport"`
 	TimeoutMs int64                `json:"timeoutMs"`
@@ -666,6 +671,32 @@ type BrowserExploreRequest struct {
 type BrowserExploreBody struct {
 	StepID  string                `json:"stepId"`
 	Request BrowserExploreRequest `json:"request"`
+}
+
+type LoginStep struct {
+	Goto    *string  `json:"goto,omitempty"`
+	Click   *string  `json:"click,omitempty"`
+	Fill    []string `json:"fill,omitempty"`
+	Press   *string  `json:"press,omitempty"`
+	WaitFor *string  `json:"waitFor,omitempty"`
+}
+
+type LoginScript struct {
+	Steps    []LoginStep `json:"steps"`
+	SignedIn string      `json:"signedIn"`
+}
+
+type SessionOpenRequest struct {
+	Role      string               `json:"role"`
+	Script    LoginScript          `json:"script"`
+	Target    *ProbeTarget         `json:"target,omitempty"`
+	Viewport  BrowserProbeViewport `json:"viewport"`
+	TimeoutMs int64                `json:"timeoutMs"`
+}
+
+type SessionOpenBody struct {
+	StepID  string             `json:"stepId"`
+	Request SessionOpenRequest `json:"request"`
 }
 
 type HTTPMethod string
@@ -930,10 +961,31 @@ type EvidenceRequest struct {
 	Baseline []BaselineScreenshot `json:"baseline,omitempty"`
 }
 
+type ProbeRunBodyHoldCaptureItemPathItem struct {
+	Key   *string `json:"key,omitempty"`
+	Index *int64  `json:"index,omitempty"`
+}
+
+type ProbeRunBodyHoldCaptureItem struct {
+	Name string                                `json:"name"`
+	Path []ProbeRunBodyHoldCaptureItemPathItem `json:"path"`
+}
+
+type ProbeRunBodyHoldFillItem struct {
+	Name string `json:"name"`
+	From string `json:"from"`
+}
+
+type ProbeRunBodyHold struct {
+	Capture []ProbeRunBodyHoldCaptureItem `json:"capture,omitempty"`
+	Fill    []ProbeRunBodyHoldFillItem    `json:"fill,omitempty"`
+}
+
 type ProbeRunBody struct {
-	StepID   string           `json:"stepId"`
-	Probe    Probe            `json:"probe"`
-	Evidence *EvidenceRequest `json:"evidence,omitempty"`
+	StepID   string            `json:"stepId"`
+	Probe    Probe             `json:"probe"`
+	Evidence *EvidenceRequest  `json:"evidence,omitempty"`
+	Hold     *ProbeRunBodyHold `json:"hold,omitempty"`
 }
 
 type ExecBody struct {
@@ -1106,6 +1158,29 @@ type ClaimExercisedBody struct {
 	Exercised ClaimExercisedBodyExercised `json:"exercised"`
 }
 
+type ClaimSourceBodySourceOp string
+
+const (
+	ClaimSourceBodySourceOpTree  ClaimSourceBodySourceOp = "tree"
+	ClaimSourceBodySourceOpFiles ClaimSourceBodySourceOp = "files"
+	ClaimSourceBodySourceOpGrep  ClaimSourceBodySourceOp = "grep"
+)
+
+type ClaimSourceBodySource struct {
+	Op         ClaimSourceBodySourceOp `json:"op"`
+	Offset     *int64                  `json:"offset,omitempty"`
+	Paths      []string                `json:"paths,omitempty"`
+	MaxBytes   *int64                  `json:"maxBytes,omitempty"`
+	Text       *string                 `json:"text,omitempty"`
+	Path       *string                 `json:"path,omitempty"`
+	IgnoreCase *bool                   `json:"ignoreCase,omitempty"`
+}
+
+type ClaimSourceBody struct {
+	StepID string                `json:"stepId"`
+	Source ClaimSourceBodySource `json:"source"`
+}
+
 type Executor string
 
 const (
@@ -1185,6 +1260,7 @@ type BrowserStepError string
 const (
 	BrowserStepErrorTimeout    BrowserStepError = "timeout"
 	BrowserStepErrorNotFound   BrowserStepError = "not_found"
+	BrowserStepErrorCovered    BrowserStepError = "covered"
 	BrowserStepErrorMismatch   BrowserStepError = "mismatch"
 	BrowserStepErrorNavigation BrowserStepError = "navigation"
 	BrowserStepErrorRefused    BrowserStepError = "refused"
@@ -1201,6 +1277,7 @@ type BrowserStepOutcome struct {
 	Value      *string           `json:"value,omitempty"`
 	Error      *BrowserStepError `json:"error,omitempty"`
 	Screenshot *int64            `json:"screenshot,omitempty"`
+	Page       *string           `json:"page,omitempty"`
 }
 
 type PixelDiff struct {
@@ -1353,6 +1430,43 @@ type BrowserExploreResult struct {
 	Truncated        bool                         `json:"truncated"`
 }
 
+type SessionOpenStatus string
+
+const (
+	SessionOpenStatusOpen   SessionOpenStatus = "open"
+	SessionOpenStatusFailed SessionOpenStatus = "failed"
+)
+
+type SessionOpenResultCarriesItem string
+
+const (
+	SessionOpenResultCarriesItemCookies       SessionOpenResultCarriesItem = "cookies"
+	SessionOpenResultCarriesItemAuthorization SessionOpenResultCarriesItem = "authorization"
+)
+
+type SessionFailureCode string
+
+const (
+	SessionFailureCodeCredentialUnavailable SessionFailureCode = "credential_unavailable"
+	SessionFailureCodePlaceholderRefused    SessionFailureCode = "placeholder_refused"
+	SessionFailureCodeLoginPage             SessionFailureCode = "login_page"
+	SessionFailureCodeFieldMissing          SessionFailureCode = "field_missing"
+	SessionFailureCodeNotAPasswordField     SessionFailureCode = "not_a_password_field"
+	SessionFailureCodeStepFailed            SessionFailureCode = "step_failed"
+	SessionFailureCodeNotSignedIn           SessionFailureCode = "not_signed_in"
+	SessionFailureCodeTimeout               SessionFailureCode = "timeout"
+	SessionFailureCodeRunnerFailed          SessionFailureCode = "runner_failed"
+	SessionFailureCodeUnavailable           SessionFailureCode = "unavailable"
+)
+
+type SessionOpenResult struct {
+	Status     SessionOpenStatus              `json:"status"`
+	Carries    []SessionOpenResultCarriesItem `json:"carries,omitempty"`
+	Code       *SessionFailureCode            `json:"code,omitempty"`
+	Step       *int64                         `json:"step,omitempty"`
+	DurationMs int64                          `json:"durationMs"`
+}
+
 type StepResultBodyBrowserRefusal string
 
 const (
@@ -1418,6 +1532,20 @@ type StepResultBodyExercised struct {
 	Files    []StepResultBodyExercisedFilesItem `json:"files"`
 }
 
+type StepResultBodySourceFilesItem struct {
+	Path string  `json:"path"`
+	Text *string `json:"text,omitempty"`
+	Cut  *bool   `json:"cut,omitempty"`
+}
+
+type StepResultBodySource struct {
+	Paths     []string                        `json:"paths,omitempty"`
+	Next      *int64                          `json:"next,omitempty"`
+	Files     []StepResultBodySourceFilesItem `json:"files,omitempty"`
+	Scanned   *int64                          `json:"scanned,omitempty"`
+	Truncated *bool                           `json:"truncated,omitempty"`
+}
+
 type StepResultBody struct {
 	StepID             string                        `json:"stepId"`
 	Executor           Executor                      `json:"executor"`
@@ -1427,10 +1555,13 @@ type StepResultBody struct {
 	Probe              *ProbeResult                  `json:"probe,omitempty"`
 	Services           []StepResultBodyServicesItem  `json:"services,omitempty"`
 	BrowserExploration *BrowserExploreResult         `json:"browserExploration,omitempty"`
+	Session            *SessionOpenResult            `json:"session,omitempty"`
+	Held               []string                      `json:"held,omitempty"`
 	BrowserRefusal     *StepResultBodyBrowserRefusal `json:"browserRefusal,omitempty"`
 	Sandbox            *SandboxResult                `json:"sandbox,omitempty"`
 	Snapshot           *StepResultBodySnapshot       `json:"snapshot,omitempty"`
 	Exercised          *StepResultBodyExercised      `json:"exercised,omitempty"`
+	Source             *StepResultBodySource         `json:"source,omitempty"`
 	Redactions         *int64                        `json:"redactions,omitempty"`
 	DurationMs         *int64                        `json:"durationMs,omitempty"`
 }
@@ -1642,6 +1773,8 @@ func newBody(t MessageType) (any, bool) {
 		return new(ClaimReleaseBody), true
 	case MessageTypeBrowserExplore:
 		return new(BrowserExploreBody), true
+	case MessageTypeSessionOpen:
+		return new(SessionOpenBody), true
 	case MessageTypeProbeRun:
 		return new(ProbeRunBody), true
 	case MessageTypeExec:
@@ -1660,6 +1793,8 @@ func newBody(t MessageType) (any, bool) {
 		return new(ClaimSnapshotBody), true
 	case MessageTypeClaimExercised:
 		return new(ClaimExercisedBody), true
+	case MessageTypeClaimSource:
+		return new(ClaimSourceBody), true
 	case MessageTypeStepResult:
 		return new(StepResultBody), true
 	case MessageTypeStepStream:
@@ -1733,6 +1868,8 @@ func bodyType(body any) (MessageType, bool) {
 		return MessageTypeClaimRelease, true
 	case BrowserExploreBody, *BrowserExploreBody:
 		return MessageTypeBrowserExplore, true
+	case SessionOpenBody, *SessionOpenBody:
+		return MessageTypeSessionOpen, true
 	case ProbeRunBody, *ProbeRunBody:
 		return MessageTypeProbeRun, true
 	case ExecBody, *ExecBody:
@@ -1751,6 +1888,8 @@ func bodyType(body any) (MessageType, bool) {
 		return MessageTypeClaimSnapshot, true
 	case ClaimExercisedBody, *ClaimExercisedBody:
 		return MessageTypeClaimExercised, true
+	case ClaimSourceBody, *ClaimSourceBody:
+		return MessageTypeClaimSource, true
 	case StepResultBody, *StepResultBody:
 		return MessageTypeStepResult, true
 	case StepStreamBody, *StepStreamBody:

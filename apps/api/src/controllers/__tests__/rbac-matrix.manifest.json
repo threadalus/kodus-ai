@@ -1,5 +1,16 @@
 [
   {
+    "key": "agent.controller.ts#conversation",
+    "httpMethod": "POST",
+    "urlPath": "/agent/conversation",
+    "expected": {
+      "owner": "allow",
+      "billing_manager": "deny",
+      "repo_admin": "deny",
+      "contributor": "deny"
+    }
+  },
+  {
     "key": "businessLogic.controller.ts#intent",
     "httpMethod": "GET",
     "urlPath": "/business-logic/intent",
@@ -556,7 +567,7 @@
     "expected": {
       "owner": "allow",
       "billing_manager": "deny",
-      "repo_admin": "allow",
+      "repo_admin": "deny",
       "contributor": "deny"
     }
   },
@@ -1337,7 +1348,7 @@
     "expected": {
       "owner": "allow",
       "billing_manager": "deny",
-      "repo_admin": "allow",
+      "repo_admin": "deny",
       "contributor": "deny"
     }
   },
@@ -1359,7 +1370,7 @@
     "expected": {
       "owner": "allow",
       "billing_manager": "deny",
-      "repo_admin": "allow",
+      "repo_admin": "deny",
       "contributor": "deny"
     }
   },
@@ -1485,6 +1496,17 @@
     }
   },
   {
+    "key": "organization.controller.ts#updateOrganizationName",
+    "httpMethod": "PATCH",
+    "urlPath": "/organization/name",
+    "expected": {
+      "owner": "allow",
+      "billing_manager": "deny",
+      "repo_admin": "deny",
+      "contributor": "deny"
+    }
+  },
+  {
     "key": "organizationParameters.controller.ts#clearModelOverrides",
     "httpMethod": "POST",
     "urlPath": "/organization-parameters/model-overrides/clear",
@@ -1595,6 +1617,17 @@
     }
   },
   {
+    "key": "organizationParameters.controller.ts#listModels",
+    "httpMethod": "GET",
+    "urlPath": "/organization-parameters/list-models",
+    "expected": {
+      "owner": "allow",
+      "billing_manager": "deny",
+      "repo_admin": "deny",
+      "contributor": "deny"
+    }
+  },
+  {
     "key": "organizationParameters.controller.ts#listModelsWithKey",
     "httpMethod": "POST",
     "urlPath": "/organization-parameters/list-models",
@@ -1689,7 +1722,7 @@
     "expected": {
       "owner": "allow",
       "billing_manager": "deny",
-      "repo_admin": "allow",
+      "repo_admin": "deny",
       "contributor": "deny"
     }
   },
@@ -1788,7 +1821,7 @@
     "expected": {
       "owner": "allow",
       "billing_manager": "deny",
-      "repo_admin": "allow",
+      "repo_admin": "deny",
       "contributor": "deny"
     }
   },
@@ -1821,7 +1854,7 @@
     "expected": {
       "owner": "allow",
       "billing_manager": "deny",
-      "repo_admin": "allow",
+      "repo_admin": "deny",
       "contributor": "deny"
     }
   },
@@ -3285,6 +3318,17 @@
       "owner": "allow",
       "billing_manager": "deny",
       "repo_admin": "allow",
+      "contributor": "deny"
+    }
+  },
+  {
+    "key": "ssoConfig.controller.ts#checkDomainVerification",
+    "httpMethod": "POST",
+    "urlPath": "/sso-config/domain-verification/check",
+    "expected": {
+      "owner": "allow",
+      "billing_manager": "deny",
+      "repo_admin": "deny",
       "contributor": "deny"
     }
   },

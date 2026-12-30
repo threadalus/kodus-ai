@@ -35,7 +35,7 @@ const makeStage = (
     graph: {
         generateContext?: jest.Mock;
         generateContextLegacy?: jest.Mock;
-        findByExternalId?: jest.Mock;
+        findForConnection?: jest.Mock;
     } = {},
 ) => {
     const reviewOrchestrator = {
@@ -47,8 +47,8 @@ const makeStage = (
             graph.generateContextLegacy ?? jest.fn().mockResolvedValue(''),
     };
     const repositoryService = {
-        findByExternalId:
-            graph.findByExternalId ?? jest.fn().mockResolvedValue(null),
+        findForConnection:
+            graph.findForConnection ?? jest.fn().mockResolvedValue(null),
     };
     const stage = new AgentReviewStage(
         {
@@ -195,13 +195,14 @@ describe('AgentReviewStage — losses the run records (#2066)', () => {
     });
 
     it('falls back to legacy call graph without CALLGRAPH_FAILED when repository lookup throws', async () => {
-        const legacyXml = '<CallGraph><Summary changedFunctions="1" /></CallGraph>';
+        const legacyXml =
+            '<CallGraph><Summary changedFunctions="1" /></CallGraph>';
         const dbError = new Error(
             'column RepositoryModel.ast_graph_merged_during_build does not exist',
         );
         const { stage, graphContext, repositoryService, reviewOrchestrator } =
             makeStage({
-                findByExternalId: jest.fn().mockRejectedValue(dbError),
+                findForConnection: jest.fn().mockRejectedValue(dbError),
                 generateContextLegacy: jest.fn().mockResolvedValue(legacyXml),
             });
 
@@ -210,7 +211,7 @@ describe('AgentReviewStage — losses the run records (#2066)', () => {
             makeContext({ sandboxHandle: sandbox() }),
         );
 
-        expect(repositoryService.findByExternalId).toHaveBeenCalled();
+        expect(repositoryService.findForConnection).toHaveBeenCalled();
         expect(graphContext.generateContextLegacy).toHaveBeenCalledTimes(1);
         expect(graphContext.generateContext).not.toHaveBeenCalled();
         expect(kinds(result)).not.toContain('CALLGRAPH_FAILED');
@@ -234,7 +235,9 @@ describe('AgentReviewStage — losses the run records (#2066)', () => {
         ],
         [
             'context timeout',
-            new Error('kodus-graph context timed out: Command timed out after 60000ms'),
+            new Error(
+                'kodus-graph context timed out: Command timed out after 60000ms',
+            ),
             'kodus-graph context timed out',
         ],
         [
@@ -290,7 +293,7 @@ describe('AgentReviewStage — losses the run records (#2066)', () => {
             .mockResolvedValue('<CallGraph><Summary /></CallGraph>');
         const { stage } = makeStage({
             generateContext,
-            findByExternalId: jest.fn().mockResolvedValue({
+            findForConnection: jest.fn().mockResolvedValue({
                 uuid: 'repo-uuid-1',
                 astGraphStatus: 'ready',
             }),
@@ -300,7 +303,9 @@ describe('AgentReviewStage — losses the run records (#2066)', () => {
             stage,
             makeContext({
                 sandboxHandle: sandbox(),
-                changedFiles: [{ filename: 'src/caller.ts', status: 'modified' }],
+                changedFiles: [
+                    { filename: 'src/caller.ts', status: 'modified' },
+                ],
                 ignoredFiles: ['src/deleted.ts', 'docs/ignored.ts'],
                 ignoredFileChanges: [
                     {

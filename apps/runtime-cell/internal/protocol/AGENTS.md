@@ -9,6 +9,7 @@ The types and constants are generated from `libs/runtime/protocol` (zod) and nev
 - The strict parse before any schema: `strictjson.go` `parseStrict` (duplicate keys, depth, trailing data, reserved keys such as `__proto__`), mirroring `libs/runtime/protocol/strict-json.ts`; `jsonschema.go`, a validator of exactly the keywords the TS side emits.
 - Refinements mirrored from zod: `CheckReadOnlySQL`, `CheckBrowserExploreRequest`, `CheckBrowserExploreResult`, `BrowserSelectorProblem` (`codec.go`); `sandbox.go` `CheckSandboxOp`, `CheckCallerEnv`, `SandboxExecMaxEnvWire`; `authored_files.go` `CheckAuthoredFiles`.
 - Hello features: `features.go` `Features`, `Accepted` (a field of `HubAcceptedFeatures` is sent only when the hub's ack names it), `MaxClaimSize`.
+- `probe.run` `hold` and `step.result` `held` (feature `heldValues`): names, paths and step ids of values the cell keeps; never a value.
 - Times: `timestamp.go` `ParseTime`, `FormatTime`.
 
 ## Does not own
@@ -32,7 +33,7 @@ The types and constants are generated from `libs/runtime/protocol` (zod) and nev
 
 ## Module map
 
-Files (9, tests apart): `authored_files.go`, `codec.go`, `constants_gen.go`, `features.go`, `jsonschema.go`, `sandbox.go`, `strictjson.go`, `timestamp.go`, `types_gen.go`
+Files (10, tests apart): `authored_files.go`, `codec.go`, `constants_gen.go`, `features.go`, `jsonschema.go`, `login_codec.go`, `sandbox.go`, `strictjson.go`, `timestamp.go`, `types_gen.go`
 
 Imports these Runtime modules:
 
@@ -49,6 +50,7 @@ Imported by:
 - [`apps/runtime-cell/internal/agent/evidence`](../agent/evidence/AGENTS.md)
 - [`apps/runtime-cell/internal/agent/outbox`](../agent/outbox/AGENTS.md)
 - [`apps/runtime-cell/internal/agent/pool`](../agent/pool/AGENTS.md)
+- [`apps/runtime-cell/internal/agent/source`](../agent/source/AGENTS.md)
 - [`apps/runtime-cell/internal/browser`](../browser/AGENTS.md)
 - [`apps/runtime-cell/internal/drivers/dockergvisor`](../drivers/dockergvisor/AGENTS.md)
 - [`apps/runtime-cell/internal/drivers/localdocker`](../drivers/localdocker/AGENTS.md)

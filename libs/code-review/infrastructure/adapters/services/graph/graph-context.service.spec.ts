@@ -564,6 +564,9 @@ describe('GraphContextService', () => {
             astGraphRepo.exportSubgraphJsonString.mockResolvedValue(
                 dbSubgraphJson,
             );
+            (astGraphRepo as any).exportNamedNodesJsonString = jest
+                .fn()
+                .mockResolvedValue('[]');
             const realSandbox = {
                 type: 'local',
                 sandboxId: 'local-real',

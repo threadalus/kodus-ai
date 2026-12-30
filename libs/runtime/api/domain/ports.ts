@@ -121,7 +121,7 @@ export interface RuntimeApiConfig {
     suiteCi?: boolean;
     /** Enable only after every Runtime worker accepts Git configuration and suite revision fields. */
     revisionCommands?: boolean;
-    /** API_RUNTIME_ASKED_RUNS_PER_PR_DAY: Runs asked by hand on one PR and environment in 24 hours (domain/trigger-rules.ts); unset, the default. */
+    /** API_RUNTIME_ASKED_RUNS_PER_PR_DAY: Runs asked by hand on one PR and environment in 24 hours (domain/trigger-rules.ts); unset, no limit. */
     askedRunsPerPrDay?: number;
     /** Kodus on-call users: global stop and managed cells (API_RUNTIME_ONCALL_USER_IDS). */
     oncallUserIds: string[];
@@ -351,6 +351,13 @@ export interface RuntimeGitPort {
     /** Whether the Git identity belongs to the org of the integration; undefined when the platform cannot say (which denies). */
     isOrganizationMember(input: OrgTeam & { identity: GitIdentity }): Promise<boolean | undefined>;
     /**
+     * Whether the PR holds this comment, written by this identity, as a Runtime command: a webhook may not be signed,
+     * so who asked is read back from the Git API. undefined when the platform cannot say (which denies).
+     */
+    isCommandByIdentity(
+        input: OrgTeam & { repositoryId: string; repositoryName: string; prNumber: number; commentId: string; identity: GitIdentity },
+    ): Promise<boolean | undefined>;
+    /**
      * The newest open, non-fork pull request of the repository whose source
      * branch is `branch`, with its shas, or null when there is none: the PR a
      * paired repository of a multi-repository Run boots (pair_branches).
@@ -375,6 +382,10 @@ export interface RuntimeGitPort {
     compareWithMain?(
         input: OrgTeam & { repositoryId: string; repositoryName: string; main: string; head: string },
     ): Promise<{ mergeBase: string; behindBy: number } | null | 'unsupported_platform'>;
+    /** The last commits that changed `path`, newest first, up to `sha`. `unsupported_platform` when this platform cannot say. Throws on a Git API failure. */
+    listFileCommits?(
+        input: OrgTeam & { repositoryId: string; repositoryName: string; path: string; sha: string; limit: number },
+    ): Promise<Array<{ sha: string; date?: string; message: string }> | null | 'unsupported_platform'>;
     /**
      * An "eyes" reaction on the PR comment that asked for a Run, so the asker sees it was heard. A platform without comment
      * reactions (Bitbucket, Azure Repos) does nothing. May throw; the caller treats it as best effort.
@@ -403,7 +414,15 @@ export interface RuntimeGitPort {
      * failure or a file larger than maxBytes.
      */
     readFilesAtCommit?(
-        input: OrgTeam & { repositoryId: string; repositoryName: string; paths: string[]; sha: string; maxBytes: number },
+        input: OrgTeam & {
+            repositoryId: string;
+            repositoryName: string;
+            paths: string[];
+            sha: string;
+            maxBytes: number;
+            /** Counts the files read one call each because the batch did not settle them (a platform with no batch read): the caller bounds its reads by it. */
+            singleReads?: { count: number };
+        },
     ): Promise<Map<string, string | null> | 'unsupported_platform'>;
     /**
      * Every file path of the repository at an exact commit, from the
@@ -495,6 +514,8 @@ export interface RuntimeRepoTokenIssuer {
      * never the PAT.
      */
     issue(input: OrgTeam & { repositoryId: string; repositoryName: string; checkout?: RepoCheckout }): Promise<string>;
+    /** `count` tokens of `issue`, each its own, for the claims of one suite: what the commits say of the submodules is read once. */
+    issueMany?(input: OrgTeam & { repositoryId: string; repositoryName: string; checkout?: RepoCheckout }, count: number): Promise<string[]>;
     /**
      * A token for a git submodule's repository, named by owner/name (application/submodule-tokens.ts): GitHub App
      * installations only. Throws naming the repository and the path when the App does not reach it.
@@ -809,6 +830,19 @@ export interface KeptCheckResultsReader {
     failuresOnLaterPrs(organizationId: string, scope: { environmentId: string; repositoryId?: string }): Promise<number>;
 }
 
+/** The learned login's state per role of an environment (runtime_login_scripts, written by the worker; read only). */
+export interface LoginScriptsReader {
+    /**
+     * Per role. `checkedAt`: the last time the row said something about the account (its state changed, or a session opened
+     * with it); a state older than the account's last save is not about the account as it is now.
+     */
+    states(
+        organizationId: string,
+        environmentId: string,
+    ): Promise<Record<string, { state: 'learned' | 'failed'; at?: string; code?: string; step?: number; checkedAt: string }>>;
+}
+export const RUNTIME_LOGIN_SCRIPTS_READER = Symbol.for('RuntimeApi.LoginScriptsReader');
+
 export const RUNTIME_KEPT_CHECK_RESULTS_READER = Symbol.for('RuntimeApi.KeptCheckResultsReader');
 
 /** `runtime_settings` and `runtime_repository_settings`, product Postgres (§8), written by the API. */
@@ -1089,6 +1123,8 @@ export interface EnvironmentSetupStatus {
     state: EnvironmentSetupRecord['state'];
     requestedAt: string;
     updatedAt: string;
+    /** The latest request whose setup ended without a record of its own (the record's yieldedRequestedAt). */
+    yieldedRequestedAt?: string;
     /** The live progress' own time (the worker saves it without touching updatedAt); only while setting up. */
     progressAt?: string;
 }

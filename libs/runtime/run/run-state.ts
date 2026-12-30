@@ -1,13 +1,14 @@
 import { type BlockerKind, type BrowserRefusal, type CheckConclusion as SharedCheckConclusion, DEFAULT_PARTLY_TESTED_CHECK, type FindingIntent, type FindingKind, type PartlyTestedCheck, type TimeoutCause, UNPROVEN_SUCCESS_REASONS, type Verdict } from '@libs/runtime/contracts/enums';
 
 import { isNonServableFile } from '@libs/runtime/entry-points/no-effect';
+import { ACKNOWLEDGED_ONLY } from '@libs/runtime/gate/gate';
 
 import { type ExercisedSummary, exercisedShortfall } from './exercised-lines';
 import type { LeafChangeSet } from './leaf-changes';
 import type { ReplayLanes } from './replay-lanes';
 import type { ResponseDiff } from './response-diff';
 import { type ProbeProof, sealProbeVerdict } from './side-outcome';
-import { comparedNothing, NOTHING_TESTED_LABEL, UNREACHABLE_ONLY_TITLE } from './tested-entry-points';
+import { comparedNothing, NOTHING_TESTED_LABEL, toConfirmTitle, UNREACHABLE_ONLY_TITLE } from './tested-entry-points';
 
 // Run lifecycle (docs §3). Every transition is one DBOS step in the
 // runtime-worker; the Postgres projection (runtime.runtime_runs) is written by the same step.
@@ -141,6 +142,8 @@ export interface ProbeVerdict {
     exercised?: string;
     /** The changed file with no route of its own that the agent says `entryPoint` reaches (its mapping, not coverage). */
     via?: string;
+    /** The other changed files the same request reaches (contracts/run-plan.ts PlannedProbe.alsoVia). */
+    alsoVia?: string[];
     verdict: Verdict;
     findingKind?: FindingKind;
     /** Set by the intent classifier; intended findings never lead to success. */
@@ -214,6 +217,14 @@ export interface ProbeVerdict {
      * Set, a finding is the PR's intended change (`intent: 'intended'`).
      */
     intendedChange?: Array<{ field: string; base: string; pr: string; file: string; line: number }>;
+    /**
+     * The sentence of the PR's own text (`title`, `description`, `task:<id>`) that asks for this difference, as the intent
+     * classifier found it and the worker checked it is there. Set, a finding is the PR's intended change: the check waits
+     * for a person, never green.
+     */
+    intendedQuote?: { source: string; quote: string };
+    /** Main failed the request with a server error on every round and the PR never did (gate.ts `clearsServerError`). */
+    recovered?: true;
     /**
      * Where the probe came from when it is not the Run's plan: a kept check
      * (docs/runtime/kept-checks.md), played on base and PR through the same gate,
@@ -318,6 +329,11 @@ export interface VerdictOutcome {
      * (onlyUnreachableLeft). Set from the uncovered detail, never by decideRunVerdict, which does not see the plan.
      */
     unreachableOnly?: true;
+    /**
+     * A partly tested Run that tested every entry point and is held only by changes that read as intended
+     * (onlyIntendedLeft): its conclusion is any partly tested Run's, its title says what is left is to confirm them.
+     */
+    intendedOnly?: true;
 }
 
 const DECIDED_WITHOUT_FINDING: ReadonlySet<Verdict> = new Set<Verdict>(['not_reproduced', 'pre_existing', 'new_endpoint', 'described_change', 'intent_mismatch']);
@@ -330,6 +346,12 @@ const SETTLES: ReadonlySet<Verdict> = new Set<Verdict>(['not_reproduced', 'new_e
 
 /** A probe both sides answered with the same 4xx: the same refusal says nothing of the changed code, so it settles no entry point. */
 export const validationOnly = (p: Pick<ProbeVerdict, 'verdict' | 'sameClientError'>) => p.verdict === 'not_reproduced' && p.sameClientError !== undefined;
+
+/**
+ * A probe both sides answered with an acknowledgment alone (gate.ts): the write a second probe reads back. The server
+ * error both sides gave is not one: what it asked stays untested, whatever another probe of the route showed.
+ */
+const showedNothing = (p: Pick<ProbeVerdict, 'verdict' | 'reason'>) => p.verdict === 'inconclusive' && p.reason.includes(ACKNOWLEDGED_ONLY);
 
 /** The Run measured its changed lines and some ran, with no shortfall against the org's threshold: evidence the changed code executed. */
 export const changedLinesRan = (s: ExercisedSummary | undefined): boolean => !!s?.measured && s.changed > 0 && s.exercised > 0 && !exercisedShortfall(s);
@@ -382,7 +404,8 @@ function decideSealed(input: VerdictInput): VerdictOutcome {
     // An intent probe the gate could not decide holds nothing back: the oracle is advisory until measured. One that proved
     // a success its text states but not the body it changed does (UNPROVEN_SUCCESS_REASONS): that request is never green.
     const holdsBack = (p: ProbeVerdict) => p.source !== 'intent' || UNPROVEN_SUCCESS_REASONS.includes(p.reason);
-    const undecided = new Set(input.probes.filter((p) => p.verdict !== 'finding' && !DECIDED_WITHOUT_FINDING.has(p.verdict) && holdsBack(p)).map((p) => p.entryPoint));
+    // One whose answer could show nothing settles nothing and leaves nothing open: another probe that read the effect settles its entry point.
+    const undecided = new Set(input.probes.filter((p) => p.verdict !== 'finding' && !DECIDED_WITHOUT_FINDING.has(p.verdict) && holdsBack(p) && !showedNothing(p)).map((p) => p.entryPoint));
     const uncovered = input.entryPoints.filter(
         (e) => !findings.some((f) => f.entryPoint === e) && (!settled.has(e) || undecided.has(e)),
     );
@@ -430,7 +453,7 @@ function decideSealed(input: VerdictInput): VerdictOutcome {
     // metrics and a check rebuilt from the state never read green where the check is not.
     if (forcedNeutral.length && verdictState === 'no_regressions') verdictState = 'partly_tested';
 
-    const actionRequired = input.prEgressDenied?.length && verdictState !== 'regression' ? [deniedHostsCause(input.prEgressDenied)] : [];
+    const actionRequired = input.prEgressDenied?.length && verdictState !== 'regression' ? [deniedHostsCause(input.prEgressDenied.map(shownHost))] : [];
     if (actionRequired.length) verdictState = 'partly_tested';
     const nothingToTest = verdictState === 'partly_tested' && !input.entryPoints.length && !input.probes.length && !forcedNeutral.length && !actionRequired.length;
 
@@ -493,6 +516,15 @@ export function onlyUnreachableLeft(
 }
 
 /**
+ * Whether all a partly tested Run left is a person's word on changes that read as intended: every entry point has a
+ * verdict, nothing else holds the check, and no probe breaks what the PR says. `uncovered` is how many entry points
+ * have none. The Run still asks for that word, so its check never turns green for it.
+ */
+export function onlyIntendedLeft(v: Pick<VerdictOutcome, 'verdictState' | 'findings' | 'intendedFindings' | 'forcedNeutral'> & Partial<Pick<VerdictOutcome, 'actionRequired' | 'unproven' | 'intentMismatches'>>, uncovered: number): boolean {
+    return v.verdictState === 'partly_tested' && v.intendedFindings.length > 0 && !v.findings.length && !v.intentMismatches?.length && !v.actionRequired?.length && !v.unproven?.length && !v.forcedNeutral.length && uncovered === 0;
+}
+
+/**
  * An entry point the extractor mapped to no route, job or command (`unmapped:<file>`, entry-points/extract.ts). Only
  * such a one may count as unreachable: a route, a page, a job or a command (`METHOD /path`, `job:`, `cli:`,
  * `dependency_surface:`) is something a request or Kody can call, whatever the planner judged. Read from the id shape
@@ -518,6 +550,9 @@ const mayBeUnreachable = (entryPoint: string) => {
     return !MANIFEST.test(file) && isNonServableFile(file);
 };
 
+/** A host name the cell reported, as text the PR may show: anything a host name cannot hold becomes '?', so no mention, tag or Markdown survives. */
+export const shownHost = (host: string): string => host.replace(/[^A-Za-z0-9._:*[\]-]/g, '?');
+
 /** "the PR's machine was denied api.example.com": the cause a check names for a PR boot the egress proxy stopped. */
 export function deniedHostsCause(hosts: readonly string[]): string {
     const shown = hosts.slice(0, 2).join(', ');
@@ -531,7 +566,7 @@ export interface CheckOutcome {
 
 type VerdictForCheck =
     | (Pick<VerdictOutcome, 'verdictState' | 'findings' | 'intendedFindings' | 'forcedNeutral'> &
-          Partial<Pick<VerdictOutcome, 'newEndpoints' | 'describedChanges' | 'intentMismatches' | 'nothingToTest' | 'actionRequired' | 'neutralHold' | 'unreachableOnly'>>)
+          Partial<Pick<VerdictOutcome, 'newEndpoints' | 'describedChanges' | 'intentMismatches' | 'nothingToTest' | 'actionRequired' | 'neutralHold' | 'unreachableOnly' | 'intendedOnly'>>)
     | { verdictState: 'could_not_boot' };
 
 export interface CheckOptions {
@@ -635,6 +670,7 @@ export function checkConclusionFor(state: RunState, verdict?: VerdictForCheck, r
         if (v.verdictState === 'partly_tested') {
             const intended = v.intendedFindings.length;
             if (v.unreachableOnly && !intended) return { conclusion: soft(v), title: `${UNREACHABLE_ONLY_TITLE}${added}${suffix(v)}` };
+            if (v.intendedOnly) return { conclusion: soft(v), title: `${toConfirmTitle(intended)}${added}${suffix(v)}` };
             const words = partlyTestedWords(v.verdictState, opts);
             const title = intended ? `${words} · ${intended} intended change${intended === 1 ? '' : 's'}` : words;
             return { conclusion: soft(v), title: `${title}${added}${suffix(v)}` };
@@ -659,8 +695,8 @@ export function checkConclusionFor(state: RunState, verdict?: VerdictForCheck, r
             return SEVERITY[stored.conclusion] > SEVERITY[computed.conclusion] ? stored : computed.conclusion === 'success' ? { ...computed, conclusion: 'neutral' } : computed;
         }
         case 'halted': {
-            // Only changes no request reaches is a partly tested Run's outcome; a halted one keeps what it left to decide.
-            const base = verdict ? fromVerdict('unreachableOnly' in verdict ? { ...verdict, unreachableOnly: undefined } : verdict) : { conclusion: 'neutral' as const, title: 'Partly tested' };
+            // Only changes no request reaches, or only changes to confirm, is a partly tested Run's outcome; a halted one keeps what it left to decide.
+            const base = verdict ? fromVerdict('findings' in verdict ? { ...verdict, unreachableOnly: undefined, intendedOnly: undefined } : verdict) : { conclusion: 'neutral' as const, title: 'Partly tested' };
             // Code that exfiltrated is a failure that needs attention, whatever else the Run saw.
             if (opts.securityViolation) return { conclusion: 'failure', title: `Security violation · ${base.title}` };
             // A security event never ends green: a regression stays a failure, what still needs action keeps

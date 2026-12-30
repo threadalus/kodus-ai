@@ -359,6 +359,7 @@ export class PermissionValidationService {
                     organizationAndTeamData,
                     userGitId,
                     contextName,
+                    gatedTask,
                 );
             }
 
@@ -731,30 +732,51 @@ export class PermissionValidationService {
     /**
      * Self-hosted permission validation: every user on the install may run
      * reviews, chat and issues — no license or seat enforcement.
+     * An allowed run carries the org's BYOK slot for `task`, as on cloud, so
+     * callers that read `byokConfig` run on the org's model instead of the
+     * env default.
      */
     private async validateSelfHostedPermissions(
         organizationAndTeamData: OrganizationAndTeamData,
-        _userGitId?: string,
-        _contextName?: string,
+        _userGitId: string | undefined,
+        contextName: string | undefined,
+        task: LlmTask,
     ): Promise<ValidationResult> {
-        // Callers take their model from this result, as on cloud; without it
-        // they fall to the server env model. A failed lookup must not block a
-        // self-hosted run, so it falls back to that default instead.
+        return this.allowedWithSelfHostedSlot(
+            organizationAndTeamData,
+            task,
+            contextName,
+        );
+    }
+
+    /** A failed BYOK read keeps the run going on the env model. */
+    private async allowedWithSelfHostedSlot(
+        organizationAndTeamData: OrganizationAndTeamData,
+        task: LlmTask,
+        contextName?: string,
+    ): Promise<ValidationResult> {
         try {
-            return {
-                allowed: true,
-                byokConfig: await this.resolveTaskSlot(
-                    organizationAndTeamData,
-                    LLM_TASK.codeReview,
-                ),
-            };
+            const byokConfig = await this.resolveTaskSlot(
+                organizationAndTeamData,
+                task,
+            );
+            return byokConfig
+                ? { allowed: true, byokConfig }
+                : { allowed: true };
         } catch (error) {
+            // Only the error class: a BYOK read can fail with key material in
+            // the message.
             this.logger.warn({
                 message:
-                    'Self-hosted model lookup failed; using the server default model',
-                context: PermissionValidationService.name,
-                error,
-                metadata: { organizationAndTeamData },
+                    'Self-hosted: could not read the BYOK config; using the env model',
+                context: contextName || PermissionValidationService.name,
+                metadata: {
+                    organizationId: organizationAndTeamData?.organizationId,
+                    teamId: organizationAndTeamData?.teamId,
+                    task,
+                    errorName:
+                        error instanceof Error ? error.name : typeof error,
+                },
             });
             return { allowed: true };
         }
